@@ -1,0 +1,117 @@
+#version 450
+// ps3recomp Vulkan backend: GPU RSX topology & big-endian index expander.
+// Matches rsx_draw_engine_write_topology_indices() winding rules exactly.
+// Regenerate with:
+//   glslangValidator -V --target-env vulkan1.0 --vn rsx_vk_index_expand_comp_spv
+//       -o rsx_vk_index_expand_comp.spv.h rsx_vk_index_expand.comp
+//   expand -t 4 rsx_vk_index_expand_comp.spv.h > tmp && mv tmp rsx_vk_index_expand_comp.spv.h
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcBuf {
+    uint src_words[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer DstIdx {
+    uint dst_idx[];
+};
+
+// prim_mode:
+//   0 = TRIANGLES (1 index per invocation: prim_count = index_count)
+//   1 = TRIANGLE_STRIP (1 triangle = 3 indices per invocation: prim_count = source_refs - 2)
+//   2 = TRIANGLE_FAN / POLYGON (1 triangle = 3 indices per invocation: prim_count = source_refs - 2)
+//   3 = QUADS (2 triangles = 6 indices per invocation: prim_count = source_refs / 4)
+//   4 = QUAD_STRIP (2 triangles = 6 indices per invocation: prim_count = (source_refs - 2) / 2)
+// src_mode:
+//   0 = sequential occurrence [0 .. N), subtract 0
+//   1 = big-endian u16 guest index stream at src_byte_off, subtract min_vertex
+//   2 = big-endian u32 guest index stream at src_byte_off, subtract min_vertex
+layout(push_constant) uniform Push {
+    uint dst_word_off;
+    uint prim_count;
+    uint mode_packed;   // (prim_mode & 0xFF) | ((src_mode & 0xFF) << 8)
+    uint src_byte_off;
+    uint min_vertex;
+} pc;
+
+uint load_u8(uint byte_off)
+{
+    uint w = src_words[byte_off >> 2u];
+    return (w >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+
+uint fetch_vtx(uint occ, uint src_mode)
+{
+    if (src_mode == 0u)
+        return occ;
+    if (src_mode == 1u) {
+        uint b = pc.src_byte_off + occ * 2u;
+        uint v = (load_u8(b) << 8u) | load_u8(b + 1u);
+        return v - pc.min_vertex;
+    }
+    uint b = pc.src_byte_off + occ * 4u;
+    uint v;
+    if ((b & 3u) == 0u) {
+        uint w = src_words[b >> 2u];
+        v = ((w & 0x000000FFu) << 24u) |
+            ((w & 0x0000FF00u) <<  8u) |
+            ((w & 0x00FF0000u) >>  8u) |
+            ((w & 0xFF000000u) >> 24u);
+    } else {
+        v = (load_u8(b) << 24u) | (load_u8(b + 1u) << 16u) |
+            (load_u8(b + 2u) << 8u) | load_u8(b + 3u);
+    }
+    return v - pc.min_vertex;
+}
+
+void main()
+{
+    uint tid = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 64u + gl_LocalInvocationID.x;
+    if (tid >= pc.prim_count)
+        return;
+
+    uint prim_mode = pc.mode_packed & 0xFFu;
+    uint src_mode  = (pc.mode_packed >> 8u) & 0xFFu;
+
+    if (prim_mode == 0u) {
+        dst_idx[pc.dst_word_off + tid] = fetch_vtx(tid, src_mode);
+    } else if (prim_mode == 1u) {
+        uint o = pc.dst_word_off + tid * 3u;
+        uint odd = tid & 1u;
+        dst_idx[o + 0u] = fetch_vtx(tid + odd, src_mode);
+        dst_idx[o + 1u] = fetch_vtx(tid + 1u - odd, src_mode);
+        dst_idx[o + 2u] = fetch_vtx(tid + 2u, src_mode);
+    } else if (prim_mode == 2u) {
+        uint o = pc.dst_word_off + tid * 3u;
+        uint i = tid + 1u;
+        dst_idx[o + 0u] = fetch_vtx(0u, src_mode);
+        dst_idx[o + 1u] = fetch_vtx(i, src_mode);
+        dst_idx[o + 2u] = fetch_vtx(i + 1u, src_mode);
+    } else if (prim_mode == 3u) {
+        uint o = pc.dst_word_off + tid * 6u;
+        uint b = tid * 4u;
+        uint v0 = fetch_vtx(b + 0u, src_mode);
+        uint v1 = fetch_vtx(b + 1u, src_mode);
+        uint v2 = fetch_vtx(b + 2u, src_mode);
+        uint v3 = fetch_vtx(b + 3u, src_mode);
+        dst_idx[o + 0u] = v0;
+        dst_idx[o + 1u] = v1;
+        dst_idx[o + 2u] = v2;
+        dst_idx[o + 3u] = v2;
+        dst_idx[o + 4u] = v3;
+        dst_idx[o + 5u] = v0;
+    } else if (prim_mode == 4u) {
+        uint o = pc.dst_word_off + tid * 6u;
+        uint q = tid * 2u;
+        uint v0 = fetch_vtx(q + 0u, src_mode);
+        uint v1 = fetch_vtx(q + 1u, src_mode);
+        uint v2 = fetch_vtx(q + 2u, src_mode);
+        uint v3 = fetch_vtx(q + 3u, src_mode);
+        dst_idx[o + 0u] = v0;
+        dst_idx[o + 1u] = v1;
+        dst_idx[o + 2u] = v2;
+        dst_idx[o + 3u] = v1;
+        dst_idx[o + 4u] = v3;
+        dst_idx[o + 5u] = v2;
+    }
+}

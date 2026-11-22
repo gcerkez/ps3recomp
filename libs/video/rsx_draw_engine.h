@@ -127,6 +127,49 @@ typedef struct rsx_be_render_state {
  * where the boundary is rather than assuming a number. */
 #define RSX_DRAW_ENGINE_TEXTURE_CACHE 1024
 
+/* Raw guest vertex attribute descriptor for GPU-side fetch & decode. */
+typedef struct rsx_be_guest_attr {
+    u8        type;         /* RSX_VERTEX_TYPE_* (0 = constant default_value) */
+    u8        size;         /* component count 1..4                           */
+    u8        is_modulo;    /* NV4097_SET_FREQUENCY_DIVIDER_OPERATION bit     */
+    u8        _pad;
+    u32       frequency;    /* 0..65535                                       */
+    u32       stride;       /* guest byte stride                              */
+    u32       first_elem;   /* element index at `data`                        */
+    const u8* data;         /* contiguous guest bytes covering [first..last]  */
+    u32       data_bytes;   /* byte span required at `data`                   */
+    float     default_value[4];
+} rsx_be_guest_attr;
+
+typedef struct rsx_be_guest_span {
+    u32 first;
+    u32 count;
+} rsx_be_guest_span;
+
+#define RSX_BE_MAX_GUEST_SPANS 16
+
+/* Raw guest draw packet for GPU-side vertex unpacking & topology expansion. */
+typedef struct rsx_be_guest_draw {
+    rsx_topology      topology;
+    u32               primitive;
+    u32               slot_count;
+    u32               vertex_stride;
+    u32               vertex_count;
+    u32               source_refs;
+    u32               draw_count;
+    int               indexed;
+    u32               vtx_idx_mode;   /* 0=range, 1=be_u16, 2=be_u32, 3=spans */
+    u32               first_vertex;
+    u32               base_index;
+    u32               src_idx_mode;   /* 0=seq, 1=be_u16-min, 2=be_u32-min    */
+    u32               min_vertex;
+    const u8*         index_data;
+    u32               index_bytes;
+    u32               span_count;
+    rsx_be_guest_span spans[RSX_BE_MAX_GUEST_SPANS];
+    rsx_be_guest_attr attrs[RSX_DSP_NUM_VERTEX_ATTR];
+} rsx_be_guest_draw;
+
 /* ---- the backend interface ---------------------------------------------- */
 
 #define RSX_BE_HAS_COLOR_SNAPSHOT 1
@@ -312,6 +355,20 @@ typedef struct rsx_draw_backend {
     void (*color_target_blit)(void* user, u32 src_surface, u32 sx, u32 sy,
                               u32 sw, u32 sh, u32 dst_surface, u32 dx, u32 dy,
                               u32 dw, u32 dh, int linear);
+
+    /* Optional. Upload one face/mip directly from raw guest texture bytes,
+     * running Morton deswizzling, endian byte-swapping and format expansion on
+     * the GPU instead of CPU rsx_texture_decode(). Return 1 if uploaded, 0 to
+     * fall back to rsx_texture_decode() + texture_upload(). */
+    int  (*texture_upload_guest)(void* user, u32 texture, u32 face, u32 mip,
+                                 u32 w, u32 h, const u8* src,
+                                 const rsx_tex_layout* tl, int argb_as_rgba);
+
+    /* Optional. Unpack raw big-endian guest vertex streams and expand RSX
+     * primitive topologies on the GPU instead of CPU rsx_vertex_fetch_many() +
+     * rsx_vertex_remap_build() + rsx_draw_engine_write_topology_indices().
+     * Return 1 when handled, 0 to fall back to the CPU fetch + draw() path. */
+    int  (*draw_guest)(void* user, const rsx_be_guest_draw* draw);
 
 } rsx_draw_backend;
 

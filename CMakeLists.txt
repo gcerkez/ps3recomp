@@ -694,6 +694,39 @@ if(UNIX)
                 glslang::glslang-default-resource-limits)
         endif()
         set_target_properties(test_shader_spirv PROPERTIES LINKER_LANGUAGE CXX)
+
+        add_executable(test_vulkan_gpu_offload
+            libs/video/tests/test_vulkan_gpu_offload.c
+            libs/video/rsx_shader_spirv.cpp
+            libs/video/rsx_draw_engine.c
+            libs/video/rsx_dispatch.c
+            libs/video/rsx_vertex_compact.c
+            libs/video/rsx_vertex_fetch.c
+            libs/video/rsx_texture_layout.c
+            libs/video/rsx_tiling.c
+            libs/video/rsx_vp_decompiler.c
+            libs/video/rsx_fp_decompiler.c
+        )
+        target_include_directories(test_vulkan_gpu_offload PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/libs/video"
+            "${CMAKE_CURRENT_SOURCE_DIR}/include"
+            "${PS3RECOMP_VULKAN_INCLUDE_DIR}"
+        )
+        target_compile_options(test_vulkan_gpu_offload PRIVATE
+            -Wall -Wextra -Wno-unused-parameter -O2)
+        target_link_libraries(test_vulkan_gpu_offload PRIVATE
+            glslang::glslang glslang::SPIRV Threads::Threads ${CMAKE_DL_LIBS} m)
+        if(TARGET SDL2::SDL2)
+            target_link_libraries(test_vulkan_gpu_offload PRIVATE SDL2::SDL2)
+        else()
+            target_include_directories(test_vulkan_gpu_offload PRIVATE ${SDL2_INCLUDE_DIRS})
+            target_link_libraries(test_vulkan_gpu_offload PRIVATE ${SDL2_LIBRARIES})
+        endif()
+        if(TARGET glslang::glslang-default-resource-limits)
+            target_link_libraries(test_vulkan_gpu_offload PRIVATE
+                glslang::glslang-default-resource-limits)
+        endif()
+        set_target_properties(test_vulkan_gpu_offload PROPERTIES LINKER_LANGUAGE CXX)
     endif()
 endif()
 

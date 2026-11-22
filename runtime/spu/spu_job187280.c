@@ -452,6 +452,128 @@ static void j_dot_setup(u128 *G)
     G[22] = spu_ila(0x10203);
 }
 
+static inline u128 j_splat0(u128 v) {
+#if defined(__SSE2__)
+    __m128i m = _mm_loadu_si128((const __m128i*)v._u32);
+    m = _mm_shuffle_epi32(m, _MM_SHUFFLE(0, 0, 0, 0));
+    u128 r; _mm_storeu_si128((__m128i*)r._u32, m); return r;
+#else
+    u128 r; r._u32[0] = r._u32[1] = r._u32[2] = r._u32[3] = v._u32[0]; return r;
+#endif
+}
+static inline u128 j_splat1(u128 v) {
+#if defined(__SSE2__)
+    __m128i m = _mm_loadu_si128((const __m128i*)v._u32);
+    m = _mm_shuffle_epi32(m, _MM_SHUFFLE(1, 1, 1, 1));
+    u128 r; _mm_storeu_si128((__m128i*)r._u32, m); return r;
+#else
+    u128 r; r._u32[0] = r._u32[1] = r._u32[2] = r._u32[3] = v._u32[1]; return r;
+#endif
+}
+static inline u128 j_splat2(u128 v) {
+#if defined(__SSE2__)
+    __m128i m = _mm_loadu_si128((const __m128i*)v._u32);
+    m = _mm_shuffle_epi32(m, _MM_SHUFFLE(2, 2, 2, 2));
+    u128 r; _mm_storeu_si128((__m128i*)r._u32, m); return r;
+#else
+    u128 r; r._u32[0] = r._u32[1] = r._u32[2] = r._u32[3] = v._u32[2]; return r;
+#endif
+}
+static inline u128 j_splat3(u128 v) {
+#if defined(__SSE2__)
+    __m128i m = _mm_loadu_si128((const __m128i*)v._u32);
+    m = _mm_shuffle_epi32(m, _MM_SHUFFLE(3, 3, 3, 3));
+    u128 r; _mm_storeu_si128((__m128i*)r._u32, m); return r;
+#else
+    u128 r; r._u32[0] = r._u32[1] = r._u32[2] = r._u32[3] = v._u32[3]; return r;
+#endif
+}
+
+static inline void j_xform_elem_fast(spu_context *ctx, u128 *G, u128 *priv, u128 scale)
+{
+    const uint32_t in_addr = G[14]._u32[0] & SPU_LS_MASK;
+    const u128 q0 = spu_ls_read128(ctx, in_addr);
+    const u128 q1 = spu_ls_read128(ctx, in_addr + 16);
+
+    G[17] = spu_ai(G[17], 1);
+    G[79] = spu_ceq(G[27], G[17]);
+
+    G[70]._u32[0] = q0._u32[0];
+    G[70]._u32[1] = q0._u32[1];
+    G[70]._u32[2] = q0._u32[2];
+    G[70]._u32[3] = 0x3F800000u;
+
+    G[68]._u32[0] = q0._u32[3];
+    G[68]._u32[1] = q1._u32[0];
+    G[68]._u32[2] = q1._u32[1];
+    G[68]._u32[3] = 0u;
+
+    G[74] = j_splat0(G[68]);
+    G[72] = j_splat1(G[68]);
+    G[64] = j_splat3(G[68]);
+    G[66] = j_splat2(G[68]);
+
+    G[67] = spu_fm(G[19], G[74]);
+    G[65] = spu_fm(G[20], G[72]);
+
+    G[71] = scale;
+    G[63] = spu_fma(G[68], G[71], G[70]);
+    G[9]  = spu_fma(G[21], G[66], G[67]);
+    G[8]  = spu_fma(G[22], G[64], G[65]);
+
+    G[10] = j_splat0(G[63]);
+    G[13] = j_splat1(G[63]);
+    G[9]  = spu_fa(G[9], G[8]);
+    G[11] = j_splat3(G[63]);
+    G[3]  = j_splat2(G[63]);
+
+    G[2]  = spu_fm(G[30], G[10]);
+    G[5]  = spu_fm(G[31], G[13]);
+    G[6]  = spu_fm(G[19], G[10]);
+    G[7]  = spu_fm(G[20], G[13]);
+    G[4]  = spu_fm(G[9], G[9]);
+    G[78] = spu_rotqbyi(G[9], 4);
+    G[76] = spu_fma(G[29], G[3], G[2]);
+    G[77] = spu_fma(G[32], G[11], G[5]);
+    G[74] = spu_fma(G[21], G[3], G[6]);
+    G[75] = spu_fma(G[22], G[11], G[7]);
+    G[70] = spu_fma(G[78], G[78], G[4]);
+    G[73] = spu_fa(G[76], G[77]);
+    G[67] = spu_fa(G[74], G[75]);
+    G[71] = spu_rotqbyi(G[70], 8);
+
+    if (priv) *priv = G[73];
+    else spu_ls_write128(ctx, G[16]._u32[0] + 0x0, G[73]);
+
+    G[10] = spu_fa(G[70], G[71]);
+    G[16] = spu_ai(G[16], 16);
+
+    G[65] = spu_frsqest(G[10]);
+    G[11] = spu_fi(G[10], G[65]);
+
+    G[64]._u32[0] = G[67]._u32[0];
+    G[64]._u32[1] = G[67]._u32[1];
+    G[64]._u32[2] = G[67]._u32[2];
+    G[64]._u32[3] = q1._u32[2];
+    spu_ls_write128(ctx, G[15]._u32[0] + 0x0, G[64]);
+
+    G[13] = spu_fm(G[11], G[10]);
+    G[3]  = spu_fm(G[11], G[39]);
+    G[14] = spu_ai(G[14], 32);
+
+    G[7]  = spu_fnms(G[11], G[13], G[28]);
+    G[4]  = spu_fma(G[7], G[3], G[11]);
+    G[5]  = spu_fm(G[9], G[4]);
+
+    G[2]._u32[0] = G[5]._u32[0];
+    G[2]._u32[1] = G[5]._u32[1];
+    G[2]._u32[2] = G[5]._u32[2];
+    G[2]._u32[3] = q1._u32[3];
+    spu_ls_write128(ctx, G[15]._u32[0] + 0x10, G[2]);
+
+    G[15] = spu_ai(G[15], 32);
+}
+
 /* Guest func_00000670: one transform-pass element. Cursors on entry:
  * G[14] input (+32/element), G[16] 16-byte out (+16), G[15] 32-byte
  * out (+32), G[17] counter (pre-increment value). The guest loop's
@@ -623,8 +745,19 @@ static void j_xform_chunk(void *varg, uint32_t b, uint32_t e)
         G[15]._u32[i] += 32u * b;
         G[17]._u32[i]  = b;
     }
-    for (uint32_t k = b; k < e; k++)
-        j_xform_elem(a->ctx, G);
+    const int aligned = (((G[14]._u32[0] | G[15]._u32[0] | G[16]._u32[0] | G[23]._u32[0]) & 0xFu) == 0);
+    if (aligned) {
+        const u128 r70 = spu_il(60);
+        const u128 r65 = spu_ls_read128(a->ctx, G[23]._u32[0] + r70._u32[0]);
+        const u128 r71 = spu_ai(G[23], 60);
+        const u128 r75 = spu_rotqby(r65, r71);
+        const u128 scale = spu_shufb(r75, r75, G[40]);
+        for (uint32_t k = b; k < e; k++)
+            j_xform_elem_fast(a->ctx, G, 0, scale);
+    } else {
+        for (uint32_t k = b; k < e; k++)
+            j_xform_elem(a->ctx, G);
+    }
 }
 
 static void j_dot_chunk(void *varg, uint32_t b, uint32_t e)
@@ -835,11 +968,11 @@ static void j_cull_chunk(void *varg, uint32_t b, uint32_t e)
 {
     const j_cull_arg *a = (const j_cull_arg *)varg;
     SPU_ALIGN16 u128 G[128];
+    memcpy(G, a->gstate, sizeof G);
     for (uint32_t t = b; t < e; t++) {
-        memcpy(G, a->gstate, sizeof G);
         for (int i = 0; i < 4; i++) {
-            G[12]._u32[i] += 3u * t;
-            G[10]._u32[i] += 12u * t;
+            G[12]._u32[i] = a->gstate[12]._u32[i] + 3u * t;
+            G[10]._u32[i] = a->gstate[10]._u32[i] + 12u * t;
         }
         a->decision[t] = (uint8_t)j_cull_test(a->ctx, G);
         a->stash[3 * t + 0] = G[16];
@@ -852,11 +985,13 @@ static void j_cull_chunk(void *varg, uint32_t b, uint32_t e)
  * triangle order, reproducing the guest's gpr[13] carry exactly. */
 static void j_cull_parallel(spu_context *ctx, const u128 *gstate, uint32_t tris)
 {
-    uint8_t *decision = (uint8_t *)malloc(tris);
-    u128 *stash = (u128 *)malloc((size_t)tris * 3 * sizeof(u128));
+    static SPU_THREAD_LOCAL uint8_t  tl_decision[2048];
+    static SPU_THREAD_LOCAL SPU_ALIGN16 u128 tl_stash[2048 * 3];
+    uint8_t *decision = (tris <= 2048) ? tl_decision : (uint8_t *)malloc(tris);
+    u128 *stash = (tris <= 2048) ? tl_stash : (u128 *)malloc((size_t)tris * 3 * sizeof(u128));
     if (!decision || !stash) {
-        free(decision);
-        free(stash);
+        if (decision != tl_decision) free(decision);
+        if (stash != tl_stash) free(stash);
         SPU_ALIGN16 u128 G[128];
         memcpy(G, gstate, sizeof G);
         j_cull_serial(ctx, G);
@@ -867,11 +1002,11 @@ static void j_cull_parallel(spu_context *ctx, const u128 *gstate, uint32_t tris)
     j_pool_run_ex(j_cull_chunk, &a, tris, 256, 1);
 
     SPU_ALIGN16 u128 W[128];
+    memcpy(W, gstate, sizeof W);
     u128 carried = gstate[13];
     for (uint32_t t = 0; t < tris; t++) {
-        memcpy(W, gstate, sizeof W);
         for (int i = 0; i < 4; i++)
-            W[10]._u32[i] += 12u * t;
+            W[10]._u32[i] = gstate[10]._u32[i] + 12u * t;
         W[14] = spu_il(4);
         if (decision[t] == J_DEC_8E0) {
             W[13] = carried;
@@ -884,8 +1019,8 @@ static void j_cull_parallel(spu_context *ctx, const u128 *gstate, uint32_t tris)
             carried = spu_a(gstate[43], stash[3 * t + 2]);
         }
     }
-    free(decision);
-    free(stash);
+    if (decision != tl_decision) free(decision);
+    if (stash != tl_stash) free(stash);
 }
 
 /* Native replacement for spu_job_00187280_spu_func_000004A0. Reads the
@@ -1007,8 +1142,19 @@ static void j_tp_phase1(void *varg, uint32_t b, uint32_t e)
             memcpy(X, G, sizeof X);
             for (int i = 0; i < 4; i++) X[17]._u32[i] = 0;
             u128 *sc = t->scratch + (size_t)g * ja->elems;
-            for (uint32_t k = 0; k < ja->elems; k++)
-                j_xform_elem_p(ctx, X, &sc[k]);
+            const int aligned = (((X[14]._u32[0] | X[15]._u32[0] | X[16]._u32[0] | X[23]._u32[0]) & 0xFu) == 0);
+            if (aligned) {
+                const u128 r70 = spu_il(60);
+                const u128 r65 = spu_ls_read128(ctx, X[23]._u32[0] + r70._u32[0]);
+                const u128 r71 = spu_ai(X[23], 60);
+                const u128 r75 = spu_rotqby(r65, r71);
+                const u128 scale = spu_shufb(r75, r75, X[40]);
+                for (uint32_t k = 0; k < ja->elems; k++)
+                    j_xform_elem_fast(ctx, X, &sc[k], scale);
+            } else {
+                for (uint32_t k = 0; k < ja->elems; k++)
+                    j_xform_elem_p(ctx, X, &sc[k]);
+            }
         }
     }
 }
@@ -1019,11 +1165,20 @@ static int j_groups_two_phase(j_job_arg *ja)
     if (!ja->mode_transform || ja->groups < 2) return 0;
     const size_t ng = (size_t)ja->groups;
     const size_t scratch_bytes = ja->have_elems ? (size_t)ja->elems * 16u : 0;
+    static SPU_THREAD_LOCAL SPU_ALIGN16 u128 tl_gsnap[16 * 128];
+    static SPU_THREAD_LOCAL SPU_ALIGN16 u128 tl_scratch[16 * 512];
     j_tp_arg t;
     t.ja = ja;
-    t.gsnap = (u128 *)aligned_alloc(16, ng * 128 * sizeof(u128));
-    t.scratch = scratch_bytes ? (u128 *)aligned_alloc(16, ng * scratch_bytes) : 0;
-    if (!t.gsnap || (scratch_bytes && !t.scratch)) { free(t.gsnap); free(t.scratch); return 0; }
+    t.gsnap = (ng <= 16) ? tl_gsnap : (u128 *)aligned_alloc(16, ng * 128 * sizeof(u128));
+    t.scratch = NULL;
+    if (scratch_bytes) {
+        t.scratch = (ng <= 16 && ja->elems <= 512) ? tl_scratch : (u128 *)aligned_alloc(16, ng * scratch_bytes);
+    }
+    if (!t.gsnap || (scratch_bytes && !t.scratch)) {
+        if (t.gsnap != tl_gsnap) free(t.gsnap);
+        if (t.scratch && t.scratch != tl_scratch) free(t.scratch);
+        return 0;
+    }
     j_pool_run_ex(j_tp_phase1, &t, (uint32_t)ng, 2, 1);
     spu_context *ctx = ja->ctx;
     /* Phase 1's LS writes (by workers, racing on ls_dirty): each group's
@@ -1056,8 +1211,8 @@ static int j_groups_two_phase(j_job_arg *ja)
                 j_cull_serial(ctx, G);
         }
     }
-    free(t.gsnap);
-    free(t.scratch);
+    if (t.gsnap != tl_gsnap) free(t.gsnap);
+    if (t.scratch && t.scratch != tl_scratch) free(t.scratch);
     return 1;
 }
 

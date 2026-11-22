@@ -1,0 +1,176 @@
+#version 450
+// ps3recomp Vulkan backend: GPU RSX vertex fetch & big-endian attribute unpacker.
+// Matches rsx_vertex_decode_element() and rsx_vertex_element_index() bit-for-bit.
+// Regenerate with:
+//   glslangValidator -V --target-env vulkan1.0 --vn rsx_vk_vertex_decode_comp_spv
+//       -o rsx_vk_vertex_decode_comp.spv.h rsx_vk_vertex_decode.comp
+//   expand -t 4 rsx_vk_vertex_decode_comp.spv.h > tmp && mv tmp rsx_vk_vertex_decode_comp.spv.h
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcBuf {
+    uint src_words[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer DstBuf {
+    vec4 dst_vec4[];
+};
+
+layout(push_constant) uniform Push {
+    uint desc_word_off;
+    uint dst_vec4_off;
+    uint vertex_count;
+    uint slot_count;
+} pc;
+
+uint load_u8(uint byte_off)
+{
+    uint w = src_words[byte_off >> 2u];
+    return (w >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+
+uint load_be16(uint byte_off)
+{
+    return (load_u8(byte_off) << 8u) | load_u8(byte_off + 1u);
+}
+
+uint load_be32(uint byte_off)
+{
+    if ((byte_off & 3u) == 0u) {
+        uint w = src_words[byte_off >> 2u];
+        return ((w & 0x000000FFu) << 24u) |
+               ((w & 0x0000FF00u) <<  8u) |
+               ((w & 0x00FF0000u) >>  8u) |
+               ((w & 0xFF000000u) >> 24u);
+    }
+    return (load_u8(byte_off) << 24u) |
+           (load_u8(byte_off + 1u) << 16u) |
+           (load_u8(byte_off + 2u) <<  8u) |
+            load_u8(byte_off + 3u);
+}
+
+float decode_be_f16(uint byte_off)
+{
+    uint h = load_be16(byte_off);
+    uint sign = (h >> 15u) << 31u;
+    uint expo = (h >> 10u) & 0x1Fu;
+    uint mant = h & 0x3FFu;
+    uint bits;
+    if (expo == 0u)
+        bits = sign;
+    else if (expo == 31u)
+        bits = sign | 0x7F800000u | (mant << 13u);
+    else
+        bits = sign | ((expo + 112u) << 23u) | (mant << 13u);
+    return uintBitsToFloat(bits);
+}
+
+void main()
+{
+    uint vid = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 64u + gl_LocalInvocationID.x;
+    if (vid >= pc.vertex_count)
+        return;
+
+    uint hdr = pc.desc_word_off;
+    uint idx_mode     = src_words[hdr + 0u];
+    uint first_vertex = src_words[hdr + 1u];
+    uint base_index   = src_words[hdr + 2u];
+    uint idx_byte_off = src_words[hdr + 3u];
+
+    uint vertex_id;
+    uint v_base = base_index;
+    if (idx_mode == 0u) {
+        vertex_id = first_vertex + vid;
+    } else if (idx_mode == 1u) {
+        vertex_id = load_be16(idx_byte_off + vid * 2u);
+    } else if (idx_mode == 2u) {
+        vertex_id = load_be32(idx_byte_off + vid * 4u);
+    } else {
+        // Multi-span DRAW_ARRAYS table at idx_byte_off (pairs of u32: end_vid, first)
+        uint span_words = idx_byte_off >> 2u;
+        uint n_spans = first_vertex;
+        vertex_id = 0u;
+        uint prev_end = 0u;
+        for (uint s = 0u; s < n_spans; s++) {
+            uint end_v = src_words[span_words + s * 2u];
+            uint start_first = src_words[span_words + s * 2u + 1u];
+            if (vid < end_v) {
+                vertex_id = start_first + (vid - prev_end);
+                break;
+            }
+            prev_end = end_v;
+        }
+        v_base = 0u;
+    }
+
+    uint out_base = pc.dst_vec4_off + vid * pc.slot_count;
+    for (uint s = 0u; s < pc.slot_count; s++) {
+        uint d = hdr + 4u + s * 8u;
+        uint d0 = src_words[d + 0u];
+        uint vtype = d0 & 0xFu;
+        uint vsize = (d0 >> 4u) & 0x7u;
+        uint modulo = (d0 >> 7u) & 0x1u;
+        uint freq = d0 >> 16u;
+
+        vec4 def = vec4(
+            uintBitsToFloat(src_words[d + 4u]),
+            uintBitsToFloat(src_words[d + 5u]),
+            uintBitsToFloat(src_words[d + 6u]),
+            uintBitsToFloat(src_words[d + 7u])
+        );
+
+        if (vtype == 0u || vsize == 0u) {
+            dst_vec4[out_base + s] = def;
+            continue;
+        }
+
+        uint elem;
+        if (freq == 0u || (freq == 1u && modulo == 0u))
+            elem = (vertex_id + v_base) & 0x000FFFFFu;
+        else if (modulo != 0u)
+            elem = vertex_id % freq;
+        else
+            elem = vertex_id / freq;
+
+        uint src_byte_off = src_words[d + 1u];
+        uint stride       = src_words[d + 2u];
+        uint first_elem   = src_words[d + 3u];
+        uint addr         = src_byte_off + (elem - first_elem) * stride;
+
+        vec4 v = vec4(0.0, 0.0, 0.0, 1.0);
+        if (vtype == 6u) {
+            // RSX_VERTEX_TYPE_CMP (11-11-10 signed normalized)
+            uint word = load_be32(addr);
+            int x = int(word & 0x7FFu);
+            int y = int((word >> 11u) & 0x7FFu);
+            int z = int((word >> 22u) & 0x3FFu);
+            if ((x & 0x400) != 0) x -= 0x800;
+            if ((y & 0x400) != 0) y -= 0x800;
+            if ((z & 0x200) != 0) z -= 0x400;
+            v = vec4(float(x) / 1023.0, float(y) / 1023.0, float(z) / 511.0, 1.0);
+        } else {
+            for (uint c = 0u; c < vsize && c < 4u; c++) {
+                float fc = 0.0;
+                if (vtype == 2u) {
+                    fc = uintBitsToFloat(load_be32(addr + c * 4u));
+                } else if (vtype == 3u) {
+                    fc = decode_be_f16(addr + c * 2u);
+                } else if (vtype == 4u) {
+                    fc = float(load_u8(addr + c)) / 255.0;
+                } else if (vtype == 7u) {
+                    fc = float(load_u8(addr + c));
+                } else if (vtype == 1u) {
+                    int sv = int(load_be16(addr + c * 2u));
+                    if (sv >= 32768) sv -= 65536;
+                    fc = float(sv) / 32767.0;
+                } else if (vtype == 5u) {
+                    int sv = int(load_be16(addr + c * 2u));
+                    if (sv >= 32768) sv -= 65536;
+                    fc = float(sv);
+                }
+                v[c] = fc;
+            }
+        }
+        dst_vec4[out_base + s] = v;
+    }
+}

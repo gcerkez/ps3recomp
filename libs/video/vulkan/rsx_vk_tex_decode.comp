@@ -1,0 +1,215 @@
+#version 450
+// ps3recomp Vulkan backend: GPU RSX texture Morton deswizzler & texel format decoder.
+// Matches rsx_texture_decode() and rsx_swizzle_offset() bit-for-bit.
+// Regenerate with:
+//   glslangValidator -V --target-env vulkan1.0 --vn rsx_vk_tex_decode_comp_spv
+//       -o rsx_vk_tex_decode_comp.spv.h rsx_vk_tex_decode.comp
+//   expand -t 4 rsx_vk_tex_decode_comp.spv.h > tmp && mv tmp rsx_vk_tex_decode_comp.spv.h
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcBuf {
+    uint src_words[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer DstBuf {
+    uint dst_words[];
+};
+
+// flags_packed:
+//   bits [7:0]   = base_format (tl->base_format)
+//   bits [11:8]  = texfmt_enum (tl->fmt)
+//   bits [16:12] = src_bpp (1, 2, 4, 8, 16)
+//   bits [21:17] = dst_bpp (1, 2, 4, 8, 16)
+//   bit  22      = swizzled
+//   bit  23      = argb_as_rgba
+//   bits [27:24] = log2w
+//   bits [31:28] = log2h
+layout(push_constant) uniform Push {
+    uint src_byte_off;
+    uint dst_word_off;
+    uint width;
+    uint height;
+    uint src_row_bytes;
+    uint flags_packed;
+    uint total_units;   // number of invocations: (w*h+3)/4 for 1B, (w*h+1)/2 for 2B, w*h for >=4B
+} pc;
+
+uint load_u8(uint byte_off)
+{
+    uint w = src_words[byte_off >> 2u];
+    return (w >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+
+uint load_be16(uint byte_off)
+{
+    return (load_u8(byte_off) << 8u) | load_u8(byte_off + 1u);
+}
+
+uint load_be32(uint byte_off)
+{
+    if ((byte_off & 3u) == 0u) {
+        uint w = src_words[byte_off >> 2u];
+        return ((w & 0x000000FFu) << 24u) |
+               ((w & 0x0000FF00u) <<  8u) |
+               ((w & 0x00FF0000u) >>  8u) |
+               ((w & 0xFF000000u) >> 24u);
+    }
+    return (load_u8(byte_off) << 24u) |
+           (load_u8(byte_off + 1u) << 16u) |
+           (load_u8(byte_off + 2u) <<  8u) |
+            load_u8(byte_off + 3u);
+}
+
+uint swizzle_offset_2d(uint x, uint y, uint l2w, uint l2h)
+{
+    uint off = 0u, shift = 0u;
+    while (l2w > 0u && l2h > 0u) {
+        off |= (x & 1u) << shift; x >>= 1u; shift++;
+        off |= (y & 1u) << shift; y >>= 1u; shift++;
+        l2w--; l2h--;
+    }
+    off |= (x | y) << shift;
+    return off;
+}
+
+uint texel_src_addr(uint px, uint src_bpp, bool swz, uint l2w, uint l2h)
+{
+    uint x = px % pc.width;
+    uint y = px / pc.width;
+    if (swz)
+        return pc.src_byte_off + swizzle_offset_2d(x, y, l2w, l2h) * src_bpp;
+    return pc.src_byte_off + y * pc.src_row_bytes + x * src_bpp;
+}
+
+uint expand5(uint v) { return (v * 255u) / 31u; }
+uint expand6(uint v) { return (v * 255u) / 63u; }
+uint expand4(uint v) { return v * 17u; }
+
+uint decode_to_u32(uint saddr, uint base_fmt, uint texfmt, bool argb_rgba)
+{
+    if (base_fmt == 0x85u || base_fmt == 0x9Eu) {
+        uint b0 = load_u8(saddr + 0u);
+        uint b1 = load_u8(saddr + 1u);
+        uint b2 = load_u8(saddr + 2u);
+        uint b3 = load_u8(saddr + 3u);
+        uint r = argb_rgba ? b0 : b1;
+        uint g = argb_rgba ? b1 : b2;
+        uint b = argb_rgba ? b2 : b3;
+        uint a = (base_fmt == 0x9Eu) ? 255u : (argb_rgba ? b3 : b0);
+        return r | (g << 8u) | (b << 16u) | (a << 24u);
+    }
+    if (base_fmt == 0x82u || base_fmt == 0x9Du) {
+        uint v = load_be16(saddr);
+        uint r = expand5((v >> 10u) & 0x1Fu);
+        uint g = expand5((v >>  5u) & 0x1Fu);
+        uint b = expand5( v         & 0x1Fu);
+        uint a = (base_fmt == 0x9Du) ? 255u : (((v & 0x8000u) != 0u) ? 255u : 0u);
+        return r | (g << 8u) | (b << 16u) | (a << 24u);
+    }
+    if (base_fmt == 0x83u) {
+        uint v = load_be16(saddr);
+        uint r = expand4((v >>  8u) & 0xFu);
+        uint g = expand4((v >>  4u) & 0xFu);
+        uint b = expand4( v         & 0xFu);
+        uint a = expand4((v >> 12u) & 0xFu);
+        return r | (g << 8u) | (b << 16u) | (a << 24u);
+    }
+    if (base_fmt == 0x84u) {
+        uint v = load_be16(saddr);
+        uint r = expand5((v >> 11u) & 0x1Fu);
+        uint g = expand6((v >>  5u) & 0x3Fu);
+        uint b = expand5( v         & 0x1Fu);
+        return r | (g << 8u) | (b << 16u) | 0xFF000000u;
+    }
+    if (base_fmt == 0x97u) {
+        uint v = load_be16(saddr);
+        uint r = expand5((v >> 11u) & 0x1Fu);
+        uint g = expand5((v >>  6u) & 0x1Fu);
+        uint b = expand5((v >>  1u) & 0x1Fu);
+        uint a = ((v & 1u) != 0u) ? 255u : 0u;
+        return r | (g << 8u) | (b << 16u) | (a << 24u);
+    }
+    if (base_fmt == 0x90u) {
+        float f = float(load_be32(saddr) >> 8u) / 16777215.0;
+        return floatBitsToUint(f);
+    }
+    // RSX_TEXFMT_R16G16 (7) or RSX_TEXFMT_R16G16F (8): two 16-bit big-endian components
+    if (texfmt == 7u || texfmt == 8u) {
+        uint c0 = load_be16(saddr + 0u);
+        uint c1 = load_be16(saddr + 2u);
+        return c0 | (c1 << 16u);
+    }
+    // RSX_TEXFMT_R32F (10)
+    if (texfmt == 10u) {
+        return load_be32(saddr);
+    }
+    return load_u8(saddr) | (load_u8(saddr + 1u) << 8u) |
+           (load_u8(saddr + 2u) << 16u) | (load_u8(saddr + 3u) << 24u);
+}
+
+void main()
+{
+    uint tid = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 64u + gl_LocalInvocationID.x;
+    if (tid >= pc.total_units)
+        return;
+
+    uint base_fmt  = pc.flags_packed & 0xFFu;
+    uint texfmt    = (pc.flags_packed >> 8u) & 0xFu;
+    uint src_bpp   = (pc.flags_packed >> 12u) & 0x1Fu;
+    uint dst_bpp   = (pc.flags_packed >> 17u) & 0x1Fu;
+    bool swz       = ((pc.flags_packed >> 22u) & 1u) != 0u;
+    bool argb_rgba = ((pc.flags_packed >> 23u) & 1u) != 0u;
+    uint l2w       = (pc.flags_packed >> 24u) & 0xFu;
+    uint l2h       = (pc.flags_packed >> 28u) & 0xFu;
+    uint npix      = pc.width * pc.height;
+
+    if (dst_bpp == 1u) {
+        uint w = 0u;
+        for (uint k = 0u; k < 4u; k++) {
+            uint px = tid * 4u + k;
+            if (px < npix) {
+                uint saddr = texel_src_addr(px, src_bpp, swz, l2w, l2h);
+                w |= load_u8(saddr) << (k * 8u);
+            }
+        }
+        dst_words[pc.dst_word_off + tid] = w;
+    } else if (dst_bpp == 2u) {
+        uint w = 0u;
+        for (uint k = 0u; k < 2u; k++) {
+            uint px = tid * 2u + k;
+            if (px < npix) {
+                uint saddr = texel_src_addr(px, src_bpp, swz, l2w, l2h);
+                uint half_val;
+                if (texfmt == 6u) {
+                    // RSX_TEXFMT_R16: 16-bit big-endian swapped to little-endian
+                    half_val = load_be16(saddr);
+                } else {
+                    // RSX_TEXFMT_R8G8: 2 bytes kept in guest byte order
+                    half_val = load_u8(saddr) | (load_u8(saddr + 1u) << 8u);
+                }
+                w |= half_val << (k * 16u);
+            }
+        }
+        dst_words[pc.dst_word_off + tid] = w;
+    } else if (dst_bpp == 4u) {
+        uint saddr = texel_src_addr(tid, src_bpp, swz, l2w, l2h);
+        dst_words[pc.dst_word_off + tid] = decode_to_u32(saddr, base_fmt, texfmt, argb_rgba);
+    } else if (dst_bpp == 8u) {
+        // RSX_TEXFMT_R16G16B16A16F (9): four 16-bit big-endian components
+        uint saddr = texel_src_addr(tid, src_bpp, swz, l2w, l2h);
+        uint c0 = load_be16(saddr + 0u);
+        uint c1 = load_be16(saddr + 2u);
+        uint c2 = load_be16(saddr + 4u);
+        uint c3 = load_be16(saddr + 6u);
+        dst_words[pc.dst_word_off + tid * 2u + 0u] = c0 | (c1 << 16u);
+        dst_words[pc.dst_word_off + tid * 2u + 1u] = c2 | (c3 << 16u);
+    } else if (dst_bpp == 16u) {
+        // RSX_TEXFMT_R32G32B32A32F (11): four 32-bit big-endian components
+        uint saddr = texel_src_addr(tid, src_bpp, swz, l2w, l2h);
+        dst_words[pc.dst_word_off + tid * 4u + 0u] = load_be32(saddr +  0u);
+        dst_words[pc.dst_word_off + tid * 4u + 1u] = load_be32(saddr +  4u);
+        dst_words[pc.dst_word_off + tid * 4u + 2u] = load_be32(saddr +  8u);
+        dst_words[pc.dst_word_off + tid * 4u + 3u] = load_be32(saddr + 12u);
+    }
+}

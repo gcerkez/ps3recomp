@@ -123,4 +123,5 @@ uint32_t g_spu_image_ls_start = 0;
 uint32_t g_spu_image_span = 0;
 void ppu_dump_bctrl_ring(uint32_t a, const char* tag) { (void)a; (void)tag; }
 uint32_t ps3_spu_image_source_ea(uint32_t img_ea) { return img_ea; }
+uint32_t ppu_prof_resolve_host(void* ra) { (void)ra; return 0; }
 

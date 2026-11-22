@@ -1595,6 +1595,12 @@ static u32 eng_texture_upload(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
         const u8* face = src + (size_t)f * face_stride;
         for (u32 m = 0; m < nlv; m++) {
             const rsx_tex_layout* tl = &lv[m].tl;
+            if (g.be->texture_upload_guest &&
+                g.be->texture_upload_guest(g.be->user, handle, f, m, lv[m].w, lv[m].h,
+                                           face + lv[m].offset, tl,
+                                           rsx_texture_argb_is_rgba())) {
+                continue;
+            }
             if (!eng_staging_reserve(tl->dst_row_bytes * tl->rows)) {
                 if (!into) g.be->texture_release(g.be->user, handle);
                 return 0;
@@ -2793,8 +2799,11 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
     dc.n_source_refs = dc.n_refs;
     /* Only a topology this engine rebuilds through an index buffer may share
      * repeated references. A line strip or a point list is drawn in the order
-     * it arrived, so collapsing duplicates would reorder it. */
-    if (allow_remap && dc.n_refs > 1) {
+     * it arrived, so collapsing duplicates would reorder it. A single
+     * non-indexed DRAW_ARRAYS range has strictly ascending vertex_ids and zero
+     * duplicates, so hashing it through rsx_vertex_remap_build would only find
+     * unique == dc.n_refs at per-vertex hash cost. */
+    if (allow_remap && dc.n_refs > 1 && !(dc.n_arr == 1 && dc.n_idx == 0)) {
         u32 unique = dc.n_refs;
         if (rsx_vertex_remap_build(&dc.ref_remap, dc.refs, dc.n_refs, &unique)) {
             dc.refs_remapped = unique < dc.n_refs;
@@ -2816,6 +2825,200 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
         return;
     }
     dc.n_verts = dc.n_refs;
+}
+
+/* Prepare a zero-CPU-loop GPU draw packet when all active attributes map to
+ * contiguous guest byte spans and no primitive-restart cuts split the draw.
+ * Returns 1 when `out` is ready for `be->draw_guest`, 0 when `dc_fetch` should
+ * run instead (immediate vertices, restart cuts, out-of-bounds/fallback attrs). */
+static int dc_prepare_guest(const rsx_vertex_layout_plan* layout, u32 prim,
+                            rsx_topology topology, int rebuild,
+                            rsx_be_guest_draw* out)
+{
+    if (!g.be->draw_guest || !dc.fetch_ok || dc.n_immediate ||
+        !layout->count || !layout->stride)
+        return 0;
+
+    memset(out, 0, sizeof *out);
+    out->topology      = topology;
+    out->primitive     = prim;
+    out->slot_count    = layout->count;
+    out->vertex_stride = layout->stride;
+
+    u32 inline_off[RSX_DSP_NUM_VERTEX_ATTR];
+    u32 inline_stride = 0;
+    u32 min_vid = 0xFFFFFFFFu, max_vid = 0;
+
+    if (dc.inl && dc.inl_bytes) {
+        if (dc.n_arr || dc.n_idx) return 0;
+        inline_stride = rsx_vertex_inline_layout(&g.rsx, inline_off);
+        if (!inline_stride || dc.inl_bytes < inline_stride) return 0;
+        const u32 n_verts = dc.inl_bytes / inline_stride;
+        out->vtx_idx_mode = 0;
+        out->first_vertex = 0;
+        out->base_index   = 0;
+        out->vertex_count = n_verts;
+        out->source_refs  = n_verts;
+        out->src_idx_mode = 0;
+        min_vid = 0;
+        max_vid = n_verts - 1u;
+    } else if (dc.n_arr && !dc.n_idx) {
+        if (dc.n_arr > RSX_BE_MAX_GUEST_SPANS) return 0;
+        u64 total = 0;
+        for (u32 b = 0; b < dc.n_arr; b++) {
+            const u32 f = dc.arr[b].first, c = dc.arr[b].count;
+            if (!c) continue;
+            if ((u64)f + c - 1ull > 0xFFFFFFFFull) return 0;
+            if (f < min_vid) min_vid = f;
+            if (f + c - 1u > max_vid) max_vid = f + c - 1u;
+            out->spans[out->span_count].first = f;
+            out->spans[out->span_count].count = c;
+            out->span_count++;
+            total += c;
+        }
+        if (!total || total > 0xFFFFFFFFull) return 0;
+        out->vtx_idx_mode = (out->span_count == 1u) ? 0u : 3u;
+        out->first_vertex = out->spans[0].first;
+        out->base_index   = 0;
+        out->vertex_count = (u32)total;
+        out->source_refs  = (u32)total;
+        out->src_idx_mode = 0;
+    } else if (dc.n_idx == 1u && !dc.n_arr) {
+        const u32 count = dc.idx[0].count;
+        if (!count) return 0;
+        const u32 base_index = rsx_dsp_vertex_data_base_index(&g.rsx);
+        rsx_dsp_index_array ia;
+        rsx_dsp_get_index_array(&g.rsx, &ia);
+        const u32 esz = ia.is_u32 ? 4u : 2u;
+        const int restart_en = rsx_dsp_restart_index_enabled(&g.rsx, ia.is_u32);
+        const u32 restart_val = rsx_dsp_restart_index(&g.rsx);
+        const u32 ia_loc = ia.location ? RSX_LOCATION_MAIN : RSX_LOCATION_LOCAL;
+        const u64 start = (u64)ia.offset + (u64)dc.idx[0].first * esz;
+        const u64 bytes = (u64)count * esz;
+        if (start > 0xFFFFFFFFull || bytes > 0xFFFFFFFFull ||
+            start + bytes > 0x100000000ull)
+            return 0;
+        const u8* run = eng_fetch_ptr(NULL, ia_loc, (u32)start, (u32)bytes);
+        if (!run) return 0;
+
+        if (ia.is_u32) {
+            for (u32 i = 0; i < count; i++) {
+                const u8* p = run + (size_t)i * 4u;
+                const u32 idx = ((u32)p[0] << 24) | ((u32)p[1] << 16) |
+                                ((u32)p[2] << 8)  | (u32)p[3];
+                if (restart_en && idx == restart_val) return 0;
+                if (idx < min_vid) min_vid = idx;
+                if (idx > max_vid) max_vid = idx;
+            }
+        } else {
+            for (u32 i = 0; i < count; i++) {
+                const u32 idx = ((u32)run[2u * i] << 8) | (u32)run[2u * i + 1u];
+                if (restart_en && idx == restart_val) return 0;
+                if (idx < min_vid) min_vid = idx;
+                if (idx > max_vid) max_vid = idx;
+            }
+        }
+
+        const u64 span = (u64)max_vid - (u64)min_vid + 1ull;
+        out->base_index  = base_index;
+        out->source_refs = count;
+        out->index_data  = run;
+        out->index_bytes = (u32)bytes;
+        if (rebuild && span <= (u64)count * 2ull + 64ull) {
+            /* Dense mesh: unpack [min_vid..max_vid] once, expand guest indices - min_vid. */
+            out->vtx_idx_mode = 0;
+            out->first_vertex = min_vid;
+            out->vertex_count = (u32)span;
+            out->src_idx_mode = ia.is_u32 ? 2u : 1u;
+            out->min_vertex   = min_vid;
+        } else {
+            /* Non-rebuilt topology or sparse indices: unpack per occurrence. */
+            out->vtx_idx_mode = ia.is_u32 ? 2u : 1u;
+            out->first_vertex = 0;
+            out->vertex_count = count;
+            out->src_idx_mode = 0;
+            out->min_vertex   = 0;
+        }
+    } else {
+        return 0;
+    }
+
+    if (rebuild) {
+        int idx_flag = 0;
+        const int remapped = (out->src_idx_mode != 0);
+        if (!eng_topology_rebuild(prim, remapped, &idx_flag)) return 0;
+        out->indexed = idx_flag;
+        out->draw_count = idx_flag
+            ? rsx_draw_engine_topology_index_count(prim, out->source_refs, NULL, 0)
+            : (out->source_refs - out->source_refs % 3u);
+    } else {
+        out->indexed    = 0;
+        out->draw_count = out->source_refs;
+    }
+    if (!out->draw_count || !out->vertex_count) return 0;
+
+    const u32 base_offset = rsx_dsp_vertex_data_base_offset(&g.rsx);
+    const u32 divider_mask = rsx_dsp_reg(&g.rsx, 0x1FC0);
+    for (u32 s = 0; s < layout->count; s++) {
+        const u32 attr = layout->attrs[s];
+        rsx_be_guest_attr* ga = &out->attrs[s];
+        rsx_dsp_vertex_attr desc;
+        rsx_dsp_get_vertex_attr(&g.rsx, attr, &desc);
+        rsx_vertex_fetch_default(&g.rsx, attr, ga->default_value);
+        if (!desc.type || !desc.size) {
+            ga->type = 0;
+            ga->size = 0;
+            continue;
+        }
+        const u32 elem_size = rsx_vertex_attrib_size(desc.type, desc.size);
+        if (!elem_size || desc.type > 7u || desc.size > 4u || desc.frequency > 0xFFFFu)
+            return 0;
+        const u32 stride = desc.stride ? desc.stride : elem_size;
+        const u32 modulo = (divider_mask >> attr) & 1u;
+        ga->type      = (u8)desc.type;
+        ga->size      = (u8)desc.size;
+        ga->is_modulo = (u8)modulo;
+        ga->frequency = desc.frequency;
+
+        if (dc.inl) {
+            const u32 off = inline_off[attr];
+            if (off + elem_size > inline_stride) return 0;
+            ga->stride     = inline_stride;
+            ga->first_elem = 0;
+            ga->data       = dc.inl + off;
+            ga->data_bytes = dc.inl_bytes - off;
+            continue;
+        }
+
+        u32 first_el = 0, last_el = 0;
+        if (rsx_vertex_freq_plain(desc.frequency, modulo)) {
+            const u64 lo = (u64)min_vid + out->base_index;
+            const u64 hi = (u64)max_vid + out->base_index;
+            if ((lo >> 20) != (hi >> 20)) return 0; /* 20-bit wrap mid-span */
+            first_el = (u32)(lo & 0x000FFFFFu);
+            last_el  = (u32)(hi & 0x000FFFFFu);
+        } else if (modulo) {
+            first_el = 0;
+            last_el  = (max_vid < desc.frequency) ? max_vid : (desc.frequency - 1u);
+        } else {
+            first_el = min_vid / desc.frequency;
+            last_el  = max_vid / desc.frequency;
+        }
+
+        const u64 prefix = rsx_dsp_resolve_vertex_offset(base_offset, desc.offset);
+        const u64 start  = prefix + (u64)first_el * stride;
+        const u64 end    = prefix + (u64)last_el * stride + elem_size;
+        if (start > 0xFFFFFFFFull || end > 0x100000000ull ||
+            end <= start || end - start > 0xFFFFFFFFull)
+            return 0;
+        const u8* ptr = eng_fetch_ptr(NULL, desc.location, (u32)start, (u32)(end - start));
+        if (!ptr) return 0;
+        ga->stride     = stride;
+        ga->first_elem = first_el;
+        ga->data       = ptr;
+        ga->data_bytes = (u32)(end - start);
+    }
+    return 1;
 }
 
 /* ---- sink ---------------------------------------------------------------- */
@@ -3548,17 +3751,24 @@ static void sink_end(void* user, const rsx_dispatch* r)
 
     rsx_vertex_layout_plan layout;
     eng_vertex_layout(&layout);
-    dc_fetch(&layout, rebuild);
-    if (!dc.n_verts || !dc.fetch_ok) return;
-
+    rsx_be_guest_draw gd;
+    int gpu_draw = dc_prepare_guest(&layout, prim, topology, rebuild, &gd);
     int indexed = 0;
-    u32 n_draw = dc.n_source_refs;
-    if (rebuild) {
-        if (!eng_topology_rebuild(prim, dc.refs_remapped, &indexed)) return;
-        n_draw = indexed
-            ? rsx_draw_engine_topology_index_count(prim, dc.n_source_refs,
-                                                   dc.cuts, dc.n_cuts)
-            : dc.n_source_refs - dc.n_source_refs % 3u;
+    u32 n_draw = 0;
+    if (gpu_draw) {
+        indexed = gd.indexed;
+        n_draw  = gd.draw_count;
+    } else {
+        dc_fetch(&layout, rebuild);
+        if (!dc.n_verts || !dc.fetch_ok) return;
+        n_draw = dc.n_source_refs;
+        if (rebuild) {
+            if (!eng_topology_rebuild(prim, dc.refs_remapped, &indexed)) return;
+            n_draw = indexed
+                ? rsx_draw_engine_topology_index_count(prim, dc.n_source_refs,
+                                                       dc.cuts, dc.n_cuts)
+                : dc.n_source_refs - dc.n_source_refs % 3u;
+        }
     }
     if (!n_draw) return;
 
@@ -3616,7 +3826,7 @@ static void sink_end(void* user, const rsx_dispatch* r)
     const u32 vtex_mask = sink_bind_vertex_textures(eng_vtex_mask(), vtextures,
                                                     vsamplers);
 
-    if (indexed) {
+    if (!gpu_draw && indexed) {
         if (!dc_reserve_indices(n_draw)) return;
         rsx_draw_engine_write_topology_indices(
             prim, dc.n_source_refs, dc.cuts, dc.n_cuts,
@@ -3757,9 +3967,32 @@ static void sink_end(void* user, const rsx_dispatch* r)
                              sf.depth_format == 1u ? 16u : 24u);
     }
 
-    const u32 uploaded = indexed ? dc.n_verts : n_draw;
-    g.be->draw(g.be->user, topology, dc.verts, uploaded, layout.stride,
-               indexed ? g.indices : NULL, indexed ? n_draw : 0);
+    if (!gpu_draw || !g.be->draw_guest(g.be->user, &gd)) {
+        if (gpu_draw) {
+            dc_fetch(&layout, rebuild);
+            if (!dc.n_verts || !dc.fetch_ok) return;
+            indexed = 0;
+            n_draw = dc.n_source_refs;
+            if (rebuild) {
+                if (!eng_topology_rebuild(prim, dc.refs_remapped, &indexed)) return;
+                n_draw = indexed
+                    ? rsx_draw_engine_topology_index_count(prim, dc.n_source_refs,
+                                                           dc.cuts, dc.n_cuts)
+                    : dc.n_source_refs - dc.n_source_refs % 3u;
+            }
+            if (!n_draw) return;
+            if (indexed) {
+                if (!dc_reserve_indices(n_draw)) return;
+                rsx_draw_engine_write_topology_indices(
+                    prim, dc.n_source_refs, dc.cuts, dc.n_cuts,
+                    dc.refs_remapped ? dc.ref_remap.occurrence_to_unique : NULL,
+                    g.indices);
+            }
+        }
+        const u32 uploaded = indexed ? dc.n_verts : n_draw;
+        g.be->draw(g.be->user, topology, dc.verts, uploaded, layout.stride,
+                   indexed ? g.indices : NULL, indexed ? n_draw : 0);
+    }
     ps_count_draw(topology, n_draw);
     /* Counted only when the draw ran the guest's OWN programs, which is what
      * the test hook means: a draw through the built-in pair is a draw, not
@@ -3906,7 +4139,7 @@ static struct {
     u32 frames;
     u32 point_size, sprite_ctl, point_params;
     double t0;
-} s_ps = { -1 };
+} s_ps = { .on = -1 };
 
 static double ps_now(void)
 {

@@ -66,6 +66,12 @@ static int j_overlap(uint32_t a, uint32_t an, uint32_t b, uint32_t bn)
 
 typedef struct { uint32_t w[4]; } j_ent;
 
+static inline int32_t j_depth_key(uint32_t x) {
+    if ((x & 0x7F800000u) == 0) return 0;
+    const int32_t m = (int32_t)(x & 0x7FFFFFFFu);
+    return (x & 0x80000000u) ? -m : m;
+}
+
 int ps3_job187f00_compute_native(spu_context *ctx)
 {
     const uint32_t M = ctx->gpr[3]._u32[0] & SPU_LS_MASK & ~0xFu;
@@ -87,31 +93,46 @@ int ps3_job187f00_compute_native(spu_context *ctx)
     /* ---- phase 1: depth keys (func_000001B0) ---- */
     /* Only lane 2 of v is kept (rotqbyi 8), and the float helpers are per-lane,
      * so the loop computes just that lane: the same fm/fma/fa operations the
-     * lifted code applies to it, on the same operands. The four splat masks are
-     * the job's own immediates (word 0/1/2/3 of the position), so lane 2 of
-     * x/y/z/w-splat * row is row.z * pos.{x,y,z,w}. */
+     * lifted code applies to it, on the same operands. Vectorized across 4
+     * elements using SIMD SPU float helpers with hardware FMA. */
     const uint32_t R0z = j_ld32(ls + M + 0x00 + 8);
     const uint32_t R1z = j_ld32(ls + M + 0x10 + 8);
     const uint32_t R2z = j_ld32(ls + M + 0x20 + 8);
     const uint32_t R3z = j_ld32(ls + M + 0x30 + 8);
-    const u128 one  = spu_ilhu(0x3F80);
-    const u128 mIns = spu_cwd(ctx->gpr[1], 12);
+    const u128 vR0 = { ._u32 = {R0z, R0z, R0z, R0z} };
+    const u128 vR1 = { ._u32 = {R1z, R1z, R1z, R1z} };
+    const u128 vR2 = { ._u32 = {R2z, R2z, R2z, R2z} };
+    const u128 vR3 = { ._u32 = {R3z, R3z, R3z, R3z} };
+    const u128 vw  = { ._u32 = {0x3F800000u, 0x3F800000u, 0x3F800000u, 0x3F800000u} };
 
     j_ent ent[J_N];   /* job workers run concurrently: stack, not static */
+    int32_t key[J_N];
 
-    for (uint32_t i = 0; i < J_N; i++) {
-        const u128 orig = j_ld128(ls + E + 16u * i);
-        const u128 rec  = j_ld128(ls + T + 32u * i);
-        const u128 pos  = spu_shufb(one, rec, mIns);          /* (x, y, z, 1.0f) */
-        const uint32_t a = spu__fm_any(R0z, pos._u32[0]);
-        const uint32_t b = spu__fm_any(R1z, pos._u32[1]);
-        const uint32_t c = spu__fma_any(R2z, pos._u32[2], a, 0, 0);
-        const uint32_t d = spu__fma_any(R3z, pos._u32[3], b, 0, 0);
-        const uint32_t vz = spu__fa_any(c, d);
-        ent[i].w[0] = vz;                                      /* rotqbyi 8: word 2 */
-        ent[i].w[1] = (i << 16) | (orig._u32[1] & 0xFFFFu);    /* halfword at bytes 4..5 */
-        ent[i].w[2] = orig._u32[2];
-        ent[i].w[3] = orig._u32[3];
+    for (uint32_t i = 0; i < J_N; i += 4) {
+        u128 orig[4], rec[4];
+        for (int k = 0; k < 4; k++) {
+            orig[k] = j_ld128(ls + E + 16u * (i + k));
+            rec[k]  = j_ld128(ls + T + 32u * (i + k));
+        }
+        u128 vx = { ._u32 = {rec[0]._u32[0], rec[1]._u32[0], rec[2]._u32[0], rec[3]._u32[0]} };
+        u128 vy = { ._u32 = {rec[0]._u32[1], rec[1]._u32[1], rec[2]._u32[1], rec[3]._u32[1]} };
+        u128 vz_in = { ._u32 = {rec[0]._u32[2], rec[1]._u32[2], rec[2]._u32[2], rec[3]._u32[2]} };
+
+        u128 a = spu_fm(vR0, vx);
+        u128 b = spu_fm(vR1, vy);
+        u128 c = spu_fma(vR2, vz_in, a);
+        u128 d = spu_fma(vR3, vw, b);
+        u128 vz_out = spu_fa(c, d);
+
+        for (int k = 0; k < 4; k++) {
+            const uint32_t idx = i + k;
+            const uint32_t vz = vz_out._u32[k];
+            ent[idx].w[0] = vz;                                      /* rotqbyi 8: word 2 */
+            ent[idx].w[1] = (idx << 16) | (orig[k]._u32[1] & 0xFFFFu);/* halfword at bytes 4..5 */
+            ent[idx].w[2] = orig[k]._u32[2];
+            ent[idx].w[3] = orig[k]._u32[3];
+            key[idx] = j_depth_key(vz);
+        }
     }
 
     /* ---- phase 2: capped gnome sort, descending (func_00000230) ----
@@ -121,13 +142,10 @@ int ps3_job187f00_compute_native(spu_context *ctx)
         uint32_t idx = 1, nxt = 2, cnt = 10240;
         while (idx <= 1023u && cnt != 0) {
             const uint32_t prev = (idx - 1u) & 0xFFFFu;
-            u128 ka, kb;
-            memset(&ka, 0, sizeof ka); memset(&kb, 0, sizeof kb);
-            ka._u32[0] = ent[idx].w[0];
-            kb._u32[0] = ent[prev].w[0];
             cnt--;
-            if (spu_fcgt(ka, kb)._u32[0] != 0) {
+            if (key[idx] > key[prev]) {
                 const j_ent t = ent[idx]; ent[idx] = ent[prev]; ent[prev] = t;
+                const int32_t tk = key[idx]; key[idx] = key[prev]; key[prev] = tk;
                 idx = (idx == 1u) ? 1u : idx - 1u;
             } else {
                 idx = nxt;

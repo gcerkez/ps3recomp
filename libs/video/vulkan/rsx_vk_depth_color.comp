@@ -1,0 +1,75 @@
+#version 450
+// ps3recomp Vulkan backend: GPU depth-as-color quantizer (Z24S8 -> RGBA8, Z16 -> R16).
+// Matches eng_depth_row_to_guest() and kEngDepthColorMSL rounding bit-for-bit
+// using Vulkan 1.0 core 32-bit umulExtended (no shaderInt64 needed).
+// Regenerate with:
+//   glslangValidator -V --target-env vulkan1.0 --vn rsx_vk_depth_color_comp_spv
+//       -o rsx_vk_depth_color_comp.spv.h rsx_vk_depth_color.comp
+//   expand -t 4 rsx_vk_depth_color_comp.spv.h > tmp && mv tmp rsx_vk_depth_color_comp.spv.h
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcDepth {
+    float src_depth[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer DstColor {
+    uint dst_words[];
+};
+
+// mode: 0 = A8R8G8B8 (24-bit depth -> RGBA8_UNORM), 1 = DEPTH16 (16-bit depth -> R16_UNORM)
+layout(push_constant) uniform Push {
+    uint src_float_off;
+    uint dst_word_off;
+    uint pixel_count;
+    uint mode;
+} pc;
+
+uint depth_round(float d, uint bits)
+{
+    uint maxv = (1u << bits) - 1u;
+    if (d >= 1.0)
+        return maxv;
+    if (!(d > 0.0))
+        return 0u;
+    uint b = floatBitsToUint(d);
+    uint e = (b >> 23u) & 0xFFu;
+    uint m = (b & 0x7FFFFFu) | ((e != 0u) ? 0x800000u : 0u);
+    uint s = 150u - max(e, 1u);
+    if (s >= 64u)
+        return 0u;
+    uint hi, lo;
+    umulExtended(m, maxv, hi, lo);
+    if (s <= 32u) {
+        uint half_lo = 1u << (s - 1u);
+        uint lo2 = lo + half_lo;
+        uint hi2 = hi + ((lo2 < lo) ? 1u : 0u);
+        return (s == 32u) ? hi2 : ((lo2 >> s) | (hi2 << (32u - s)));
+    }
+    uint sh = s - 32u;
+    return (hi + (1u << (sh - 1u))) >> sh;
+}
+
+void main()
+{
+    uint tid = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 64u + gl_LocalInvocationID.x;
+    if (pc.mode == 0u) {
+        if (tid >= pc.pixel_count)
+            return;
+        uint v = depth_round(src_depth[pc.src_float_off + tid], 24u);
+        uint r = (v >> 8u) & 0xFFu;
+        uint g = v & 0xFFu;
+        uint a = (v >> 16u) & 0xFFu;
+        dst_words[pc.dst_word_off + tid] = r | (g << 8u) | (a << 24u);
+    } else {
+        uint total_words = (pc.pixel_count + 1u) >> 1u;
+        if (tid >= total_words)
+            return;
+        uint p0 = tid * 2u;
+        uint v0 = depth_round(src_depth[pc.src_float_off + p0], 16u);
+        uint v1 = (p0 + 1u < pc.pixel_count)
+                ? depth_round(src_depth[pc.src_float_off + p0 + 1u], 16u)
+                : 0u;
+        dst_words[pc.dst_word_off + tid] = v0 | (v1 << 16u);
+    }
+}
