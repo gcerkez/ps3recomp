@@ -30,9 +30,10 @@
  *
  * Parallelization (all cursor arithmetic below is affine in the element /
  * triangle index, so chunk results are identical to the sequential run):
- *  - Groups run sequentially: the 16-byte position stream base (gpr[18])
- *    is per-group scratch -- every group re-reads the input stream and
- *    rewrites that region, and its cull pass consumes it.
+ *  - Groups can transform concurrently using private position streams.
+ *    Culling consumes these in order via the shared scratch region.
+ *    The aligned two-phase path uses bounded hardware FMA where available;
+ *    the serial path retains the SPU helpers for verification.
  *  - Within a group, transform/dot elements fan out across a host thread
  *    pool: per-element outputs are disjoint (16 B / 32 B strides) and the
  *    only loop-carried registers are the three cursors and the counter,
@@ -64,9 +65,6 @@
  * before any state is touched (and the job fields a worker could
  * race with are never dereferenced outside the mutex -- workers spin
  * on the global sequence counter only). */
-#ifndef J_SPIN_WORKER
-#define J_SPIN_WORKER 256
-#endif
 #ifndef J_SPIN_CALLER
 #define J_SPIN_CALLER 1000
 #endif
@@ -134,7 +132,7 @@ static jjob_t *j_available_locked(void)
     return j;
 }
 
-static int j_spin_worker = J_SPIN_WORKER;
+static int j_spin_worker;
 
 static void *j_worker(void *unused)
 {
@@ -170,23 +168,42 @@ static void *j_worker(void *unused)
     return 0;
 }
 
+#if defined(__AVX2__) && (defined(__GNUC__) || defined(__clang__)) && !defined(SPU_SCALAR_HELPERS)
+#define J_HAVE_FMA 1
+static int j_native_transform(void)
+{
+    static SPU_THREAD_LOCAL int enabled = -1;
+    if (enabled < 0) {
+        const char *opt = getenv("J187280_FMA");
+        enabled = __builtin_cpu_supports("fma") && (!opt || atoi(opt));
+    }
+    return enabled;
+}
+#else
+#define J_HAVE_FMA 0
+static int j_native_transform(void) { return 0; }
+#endif
+
 static void j_pool_init(void)
 {
     long n = sysconf(_SC_NPROCESSORS_ONLN);
     int want = (n > 1) ? (int)n - 1 : 0;
-    if (want > 15) want = 15;
-    /* J187280_WORKERS / J187280_SPIN: pool size and how long an idle worker
-     * spins (pause iterations) before parking. Tuning experiments. */
-    /* Defaults: 4 workers that spin ~200 us before parking. The job is
-     * called every ~250 us with ~13 us groups, so parked workers (a futex
-     * wake costs tens of us) arrived after the caller had done the work
-     * itself; 15 workers also meant 15 threads waking per submission. */
-    if (want > 4) want = 4;
-    j_spin_worker = 20000;
+    /* Native batches finish quickly enough that a second helper
+     * duplicates spin time for little throughput gain. The submitting
+     * thread always participates. Retain the legacy tuning without FMA. */
+    const int native = j_native_transform();
+    const int helpers = native ? 1 : 4;
+    if (want > helpers) want = helpers;
+    j_spin_worker = native ? 5000 : 20000;
     const char *w = getenv("J187280_WORKERS");
-    if (w && atoi(w) > 0) { long mx = (n > 1) ? n - 1 : 0; want = atoi(w) < mx ? atoi(w) : (int)mx; }
+    if (w && !strcmp(w, "0")) want = 0;
+    else if (w && atoi(w) > 0) {
+        long mx = (n > 1) ? n - 1 : 0;
+        want = atoi(w) < mx ? atoi(w) : (int)mx;
+    }
     const char *sp = getenv("J187280_SPIN");
-    if (sp && atoi(sp) > 0) j_spin_worker = atoi(sp);
+    if (sp && !strcmp(sp, "0")) j_spin_worker = 0;
+    else if (sp && atoi(sp) > 0) j_spin_worker = atoi(sp);
     int made = 0;
     for (int i = 0; i < want; i++) {
         pthread_t th;
@@ -264,11 +281,6 @@ static void j_pool_run_ex(jchunk_fn fn, void *arg, uint32_t n,
     }
     pthread_mutex_unlock(&j_pool_mtx);
     pthread_cond_destroy(&j.finished);
-}
-
-static void j_pool_run(jchunk_fn fn, void *arg, uint32_t n)
-{
-    j_pool_run_ex(fn, arg, n, 256, 2);
 }
 
 /* ------------------------------------------------------------------ */
@@ -464,6 +476,25 @@ static inline u128 j_splat3(u128 v) {
 #endif
 }
 
+/* Phase 1 already joins the output page ranges in j_groups_two_phase.
+ * Do not race on ctx->ls_dirty or bounce its cache line between cores
+ * on every vertex. The regular serial path still marks each store. */
+static inline void j_phase_store(spu_context *ctx, uint32_t addr, u128 value)
+{
+    addr &= SPU_LS_MASK & ~15u;
+#if SPU_LS_VEC
+    _mm_storeu_si128((__m128i *)(ctx->ls + addr),
+                     spu_ls_bswap_words(_mm_loadu_si128((const __m128i *)value._u8)));
+#else
+    for (int i = 0; i < 4; ++i) {
+        uint32_t word = SPU_BSWAP32(value._u32[i]);
+        memcpy(ctx->ls + addr + 4*i, &word, 4);
+    }
+#endif
+    if (__builtin_expect(g_spu_ls_wdiag != 0, 0))
+        spu_ls_write_diag(ctx, addr, value);
+}
+
 static inline void j_xform_elem_fast(spu_context *ctx, u128 *G, u128 *priv, u128 scale)
 {
     const uint32_t in_addr = G[14]._u32[0] & SPU_LS_MASK;
@@ -530,7 +561,8 @@ static inline void j_xform_elem_fast(spu_context *ctx, u128 *G, u128 *priv, u128
     G[64]._u32[1] = G[67]._u32[1];
     G[64]._u32[2] = G[67]._u32[2];
     G[64]._u32[3] = q1._u32[2];
-    spu_ls_write128(ctx, G[15]._u32[0] + 0x0, G[64]);
+    if (priv) j_phase_store(ctx, G[15]._u32[0] + 0x0, G[64]);
+    else spu_ls_write128(ctx, G[15]._u32[0] + 0x0, G[64]);
 
     G[13] = spu_fm(G[11], G[10]);
     G[3]  = spu_fm(G[11], G[39]);
@@ -544,7 +576,8 @@ static inline void j_xform_elem_fast(spu_context *ctx, u128 *G, u128 *priv, u128
     G[2]._u32[1] = G[5]._u32[1];
     G[2]._u32[2] = G[5]._u32[2];
     G[2]._u32[3] = q1._u32[3];
-    spu_ls_write128(ctx, G[15]._u32[0] + 0x10, G[2]);
+    if (priv) j_phase_store(ctx, G[15]._u32[0] + 0x10, G[2]);
+    else spu_ls_write128(ctx, G[15]._u32[0] + 0x10, G[2]);
 
     G[15] = spu_ai(G[15], 32);
 }
@@ -633,7 +666,8 @@ static inline void j_xform_elem_p(spu_context *ctx, u128 *G, u128 *priv)
     G[66] = spu_rotqby(G[68], G[69]);
     G[11] = spu_fi(G[10], G[65]);
     G[64] = spu_shufb(G[66], G[67], G[35]);
-    spu_ls_write128(ctx, G[15]._u32[0] + 0x0, G[64]);
+    if (priv) j_phase_store(ctx, G[15]._u32[0] + 0x0, G[64]);
+    else spu_ls_write128(ctx, G[15]._u32[0] + 0x0, G[64]);
     G[8]  = spu_ls_read128(ctx, G[14]._u32[0] + G[63]._u32[0]);
     G[13] = spu_fm(G[11], G[10]);
     G[3]  = spu_fm(G[11], G[39]);
@@ -643,7 +677,8 @@ static inline void j_xform_elem_p(spu_context *ctx, u128 *G, u128 *priv)
     G[4]  = spu_fma(G[7], G[3], G[11]);
     G[5]  = spu_fm(G[9], G[4]);
     G[2]  = spu_shufb(G[6], G[5], G[35]);
-    spu_ls_write128(ctx, G[15]._u32[0] + 0x10, G[2]);
+    if (priv) j_phase_store(ctx, G[15]._u32[0] + 0x10, G[2]);
+    else spu_ls_write128(ctx, G[15]._u32[0] + 0x10, G[2]);
     G[15] = spu_ai(G[15], 32);
 }
 
@@ -1090,6 +1125,99 @@ typedef struct {
     u128 *scratch;     /* groups x elems scratch results */
 } j_tp_arg;
 
+#if J_HAVE_FMA
+/* The two-phase pass discards its temporary registers. For ordinary
+ * geometry use native single precision with SPU truncation, flush and
+ * fused operations. Keep the estimate/interpolation tables unchanged.
+ * Don't use this path for the serial reference used by J187280_VERIFY. */
+static inline __m128 j_vec(u128 a) { return _mm_loadu_ps(a._f32); }
+static inline u128 j_bits(__m128 v) { u128 a; _mm_storeu_ps(a._f32, v); return a; }
+static inline __m128 j_positive_zero(__m128 x)
+{
+    return _mm_andnot_ps(_mm_cmpeq_ps(x, _mm_setzero_ps()), x);
+}
+
+/* Magnitudes below 2^16 include all normal scene coordinates and
+ * coefficients. Integer comparison also rejects SPU extended exponents.
+ * Under this bound the scaled position is below 2^33, the transformed
+ * normal below 2^18 and the squared length below 2^38. With the same
+ * bound on the inverse estimate the refinement cannot overflow IEEE. */
+static inline __m128i j_magnitude(__m128 v)
+{
+    return _mm_and_si128(_mm_castps_si128(v), _mm_set1_epi32(0x7fffffff));
+}
+static inline int j_bounded(__m128i magnitude)
+{
+    return !_mm_movemask_epi8(_mm_cmpgt_epi32(magnitude, _mm_set1_epi32(0x477fffff)));
+}
+
+__attribute__((target("avx2,fma"), noinline))
+static void j_transform_batch(spu_context *ctx, u128 *X, u128 *sc, u128 scale, uint32_t count)
+{
+    __m128i largest = j_magnitude(j_vec(scale));
+    static const unsigned rows[] = {19,20,21,22,28,29,30,31,32,39};
+    for (unsigned i = 0; i < sizeof(rows)/sizeof(rows[0]); ++i)
+        largest = _mm_max_epi32(largest, j_magnitude(j_vec(X[rows[i]])));
+    if (!j_bounded(largest)) {
+        for (uint32_t k = 0; k < count; ++k) j_xform_elem_fast(ctx, X, sc+k, scale);
+        return;
+    }
+
+    const unsigned saved = _mm_getcsr();
+    const unsigned rz = saved | _MM_ROUND_TOWARD_ZERO | _MM_FLUSH_ZERO_ON |
+                        _MM_DENORMALS_ZERO_ON | _MM_MASK_MASK;
+    _mm_setcsr(rz);
+    const uint32_t src = X[14]._u32[0], dst = X[15]._u32[0];
+    for (uint32_t k = 0; k < count; ++k) {
+        const __m128 a = j_vec(spu_ls_read128(ctx, src + 32*k));
+        const __m128 b = j_vec(spu_ls_read128(ctx, src + 32*k + 16));
+        const __m128 pos = _mm_blend_ps(a, _mm_set1_ps(1.0f), 8);
+        const __m128 n = _mm_blend_ps(_mm_castsi128_ps(_mm_alignr_epi8(
+            _mm_castps_si128(b), _mm_castps_si128(a), 12)), _mm_setzero_ps(), 8);
+        if (!j_bounded(_mm_max_epi32(j_magnitude(n), j_magnitude(pos)))) goto fallback;
+
+#define ROW(i) j_vec(X[i])
+#define LANE(v,i) _mm_shuffle_ps(v,v,_MM_SHUFFLE(i,i,i,i))
+        const __m128 p = _mm_fmadd_ps(n, j_vec(scale), pos);
+        const __m128 normal = _mm_add_ps(
+            _mm_fmadd_ps(ROW(21), LANE(n,2), _mm_mul_ps(ROW(19), LANE(n,0))),
+            _mm_mul_ps(ROW(20), LANE(n,1)));
+        const __m128 rotated = _mm_shuffle_ps(normal, normal, _MM_SHUFFLE(0,3,2,1));
+        const __m128 pairs = _mm_fmadd_ps(rotated, rotated, _mm_mul_ps(normal, normal));
+        const __m128 len = j_positive_zero(_mm_add_ps(pairs,
+            _mm_shuffle_ps(pairs, pairs, _MM_SHUFFLE(1,0,3,2))));
+        const u128 len_bits = j_bits(len);
+        const __m128 inv = j_vec(spu_fi(len_bits, spu_frsqest(len_bits)));
+        if (!j_bounded(j_magnitude(inv))) goto fallback;
+        const __m128 correction = _mm_fnmadd_ps(inv, _mm_mul_ps(inv, len), ROW(28));
+        const __m128 norm = _mm_mul_ps(normal,
+            _mm_fmadd_ps(correction, _mm_mul_ps(inv, ROW(39)), inv));
+        const __m128 clip = _mm_add_ps(
+            _mm_fmadd_ps(ROW(29), LANE(p,2), _mm_mul_ps(ROW(30), LANE(p,0))),
+            _mm_fmadd_ps(ROW(32), LANE(p,3), _mm_mul_ps(ROW(31), LANE(p,1))));
+        const __m128 world = _mm_add_ps(
+            _mm_fmadd_ps(ROW(21), LANE(p,2), _mm_mul_ps(ROW(19), LANE(p,0))),
+            _mm_fmadd_ps(ROW(22), LANE(p,3), _mm_mul_ps(ROW(20), LANE(p,1))));
+        sc[k] = j_bits(j_positive_zero(clip));
+        j_phase_store(ctx, dst + 32*k, j_bits(_mm_blend_ps(j_positive_zero(world), LANE(b,2), 8)));
+        j_phase_store(ctx, dst + 32*k + 16, j_bits(_mm_blend_ps(j_positive_zero(norm), b, 8)));
+#undef LANE
+#undef ROW
+        continue;
+fallback:
+        /* Nothing written for k yet. The reference only carries cursors
+         * across elements. Restore normal rounding before using it. */
+        _mm_setcsr(saved);
+        X[14]._u32[0] = src + 32*k;
+        X[15]._u32[0] = dst + 32*k;
+        j_xform_elem_fast(ctx, X, sc+k, scale);
+        _mm_setcsr(rz);
+    }
+    _mm_setcsr(saved);
+}
+
+#endif
+
 static void j_tp_phase1(void *varg, uint32_t b, uint32_t e)
 {
     const j_tp_arg *t = (const j_tp_arg *)varg;
@@ -1108,7 +1236,7 @@ static void j_tp_phase1(void *varg, uint32_t b, uint32_t e)
         }
         if (G[58]._u32[0] != 0) {
             G[7] = spu_ls_read128(ctx, G[23]._u32[0] + 0x30);
-            spu_ls_write128(ctx, G[44]._u32[0] + 0x0, G[7]);
+            j_phase_store(ctx, G[44]._u32[0] + 0x0, G[7]);
         }
         j_compose(ctx, G);
         if (ja->have_elems) {
@@ -1124,6 +1252,12 @@ static void j_tp_phase1(void *varg, uint32_t b, uint32_t e)
                 const u128 r71 = spu_ai(X[23], 60);
                 const u128 r75 = spu_rotqby(r65, r71);
                 const u128 scale = spu_shufb(r75, r75, X[40]);
+#if J_HAVE_FMA
+                if (j_native_transform()) {
+                    j_transform_batch(ctx, X, sc, scale, ja->elems);
+                    continue;
+                }
+#endif
                 for (uint32_t k = 0; k < ja->elems; k++)
                     j_xform_elem_fast(ctx, X, &sc[k], scale);
             } else {
@@ -1156,7 +1290,7 @@ static int j_groups_two_phase(j_job_arg *ja)
     }
     j_pool_run_ex(j_tp_phase1, &t, (uint32_t)ng, 2, 1);
     spu_context *ctx = ja->ctx;
-    /* Phase 1's LS writes (by workers, racing on ls_dirty): each group's
+    /* Mark phase 1 stores once the workers finish: each group's
      * transform output (32 bytes per element from its G[15]) and its 0x52C
      * quadword copy (16 bytes at G[44]). Everything else is written below,
      * on this thread, and marks itself. */
@@ -1361,9 +1495,8 @@ void ps3_job187280_compute_native(spu_context *ctx)
             ja.claim_all = 1;
         j_groups_chunk(&ja, 0, (uint32_t)(ja.groups > 0 ? ja.groups : 0));
     }
-    /* The pool's workers store to this context concurrently and their
-     * ls_dirty updates may race. When the pages they can write are known
-     * (the two-phase path), add exactly those; otherwise claim the whole
+    /* The two-phase workers defer page marking to the owner. Add the
+     * output ranges after the join. Other parallel paths claim the whole
      * store, as this always used to -- which made runtime/spu/spurs_job.c
      * re-stage all 256 KB after every call (~5% of the process in a battle).
      * J187280_DIRTY_ALL=1 restores the old claim. */
