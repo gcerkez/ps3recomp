@@ -115,7 +115,15 @@ static u32 s_current_display_buffer_id = 0;
  * the ticker, which presents the accumulated batch BEFORE draining further --
  * presenting on a raw flip-count change raced the drain and showed empty or
  * mixed batches (wave: black flashes, layout flicker). */
-static volatile int s_flip_pending = 0;
+#ifdef _WIN32
+static volatile LONG s_flip_pending = 0;
+#define PUBLISH_FRAME() InterlockedExchange(&s_flip_pending, 1)
+#define TAKE_FRAME() InterlockedExchange(&s_flip_pending, 0)
+#else
+static int s_flip_pending = 0;
+#define PUBLISH_FRAME() __atomic_store_n(&s_flip_pending, 1, __ATOMIC_RELEASE)
+#define TAKE_FRAME() __atomic_exchange_n(&s_flip_pending, 0, __ATOMIC_ACQUIRE)
+#endif
 /* A flip _cellGcmSetFlipCommand queued in the FIFO: | bufferId, bit 8 = ours. */
 #define GCM_FLIP_MARKER 0xFEAD0100u
 /* Flips queued into the command stream by gcm_flip_into_fifo, and how many of
@@ -150,9 +158,7 @@ static int gcm_flip_executed_take(void)
 
 int cellGcm_take_flip_pending(void)
 {
-    int v = s_flip_pending;
-    s_flip_pending = 0;
-    return v;
+    return TAKE_FRAME();
 }
 
 /* The flip now names this buffer. The shared draw engine presents on the
@@ -1812,12 +1818,10 @@ static void gcm_2d_method(u32 subch, u32 method, u32 data)
  * and halved the frame rate). Call AFTER draining. */
 int cellGcm_take_flip_pending_synced(void)
 {
-    if (!s_flip_pending) return 0;
     u32 put = vm_read32(GCM_CONTROL_GUEST_ADDR + 0);
     u32 get = vm_read32(GCM_CONTROL_GUEST_ADDR + 4);
     if (get != put) return 0;   /* frame not fully drained yet */
-    s_flip_pending = 0;
-    return 1;
+    return TAKE_FRAME();
 }
 
 /* ---- fence (SET_REFERENCE) observability ---------------------------------
@@ -2733,7 +2737,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                 /* Queued by _cellGcmSetFlipCommand, which already did the
                  * guest-visible half of the request. */
                 gcm_set_current_display_buffer(w & 7u);
-                s_flip_pending = 1;
+                PUBLISH_FRAME();
                 s_flip_request_count++;
                 /* Not past `queued`: a resync may already have written off
                  * this flip. */
@@ -3621,15 +3625,17 @@ static s32 gcm_flip_request(u32 bufferId, int in_fifo)
      * the drain does this half when it reaches it (see the 0xFEAD case). */
     if (!in_fifo) {
         gcm_set_current_display_buffer(bufferId);
-        s_flip_pending = 1;   /* ticker: present BEFORE the next drain */
         s_flip_request_count++;
-        s_flip_direct_pending = 1;
     }
     /* Flip requested but not yet shown: a subsequent cellGcmSetWaitFlip blocks
      * until the present thread's cellGcmTickFlip marks it done (vsync). */
     FLIP_LOCK();
     s_flip_status = CELL_GCM_FLIP_STATUS_WAITING;
     s_flip_req_seq++;
+    if (!in_fifo) {
+        s_flip_direct_pending = 1;
+        PUBLISH_FRAME();
+    }
     FLIP_UNLOCK();
     s_last_flip_time = get_timestamp_ns();
     if (PS3_FT_ON()) { const uint64_t t = ps3_ft_now();

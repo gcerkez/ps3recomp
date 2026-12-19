@@ -168,6 +168,7 @@ static float s_mix_buffer[CELL_AUDIO_BLOCK_SAMPLES * 2];
 #if AUDIO_BACKEND_SDL2
 
 static SDL_AudioDeviceID s_sdl_audio_dev = 0;
+static u32 s_device_frames = 1024;
 
 static int audio_backend_init(void)
 {
@@ -208,7 +209,17 @@ static int audio_backend_init(void)
 
     fprintf(stderr, "[cellAudio] SDL device: freq=%d ch=%d samples=%d format=0x%x\n",
             have.freq, have.channels, have.samples, (unsigned)have.format);
-    SDL_PauseAudioDevice(s_sdl_audio_dev, 0); /* Start playback */
+    s_device_frames = have.samples;
+    /* Prime one device period plus two mix blocks before the first pull.
+     * SDL copies the buffer. A first pull before the producer runs otherwise
+     * leaves the queue oscillating right at empty. */
+#ifndef _WIN32
+    static const float silence[(4096 + 2 * CELL_AUDIO_BLOCK_SAMPLES) * 2] = {0};
+    if (have.samples <= 4096)
+        SDL_QueueAudio(s_sdl_audio_dev, silence,
+                       (have.samples + 2 * CELL_AUDIO_BLOCK_SAMPLES) * 2 * sizeof(float));
+#endif
+    SDL_PauseAudioDevice(s_sdl_audio_dev, 0);
     return 0;
 }
 
@@ -1157,23 +1168,41 @@ static void* audio_mix_thread_func(void* arg)
                 c0 = s_n_plc_conceal; f0 = s_n_plc_fadein; s0 = s_n_stall; v0 = s_n_stall_giveup;
             } } }
 
-        /* Resync instead of playing out a stale backlog: a queue
-         * past ~12 blocks (64 ms) or a schedule more than 50 ms
-         * behind the clock means the surplus can never be consumed
-         * in real time. */
+        /* Follow the device clock with a small correction outside a band
+         * wider than one SDL pull. Never clear playable audio on a late wake.
+         * A stopped device still needs a hard cap on queued memory. */
         sched++;
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
         const long long now_ns = (long long)now.tv_sec * 1000000000LL + now.tv_nsec;
-        const long long t0_ns = (long long)t0.tv_sec * 1000000000LL + t0.tv_nsec;
-        const long long due_ns = t0_ns + (long long)sched * block_ns;
-        if (audio_backend_queued_samples() > CELL_AUDIO_BLOCK_SAMPLES * 12 ||
-            now_ns - due_ns > 50000000LL) {
-            audio_backend_drop_backlog();
-            clock_gettime(CLOCK_MONOTONIC, &t0);
-            sched = 0;
-            continue;
+        long long t0_ns = (long long)t0.tv_sec * 1000000000LL + t0.tv_nsec;
+        const u32 q = audio_backend_queued_samples();
+        if (s_sdl_audio_dev) {
+            static unsigned low, reset, count;
+            if (q <= CELL_AUDIO_BLOCK_SAMPLES) low++;
+            if (q > 4 * s_device_frames + CELL_AUDIO_SAMPLE_RATE / 4) {
+                audio_backend_drop_backlog();
+                reset++;
+            } else if (q > 2 * s_device_frames + 4 * CELL_AUDIO_BLOCK_SAMPLES) {
+                t0_ns += 2000000;
+            } else if (q < 3 * CELL_AUDIO_BLOCK_SAMPLES) {
+                t0_ns -= 500000;
+            } else if (q > s_device_frames + 4 * CELL_AUDIO_BLOCK_SAMPLES) {
+                t0_ns += 250000;
+            }
+            if (++count == 940) {
+                if (getenv("AUDIO_RATE"))
+                    fprintf(stderr, "[audio-queue] frames=%u empty-before-submit=%u resets=%u\n", q, low, reset);
+                low = reset = count = 0;
+            }
         }
+        long long due_ns = t0_ns + (long long)sched * block_ns;
+        if (now_ns - due_ns > 50000000LL) {
+            t0_ns = due_ns = now_ns;
+            sched = 0;
+        }
+        t0.tv_sec = (time_t)(t0_ns / 1000000000LL);
+        t0.tv_nsec = (long)(t0_ns % 1000000000LL);
         if (due_ns > now_ns) {
             const long long wait_ns = due_ns - now_ns;
             struct timespec ts;

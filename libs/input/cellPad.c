@@ -1448,6 +1448,38 @@ skip_inject: ;
     }  /* end connected block */
 
 emit:
+#if defined(__GNUC__) && !defined(_WIN32)
+    /* The pause loop reuses the last report on len=0. Send a real neutral
+     * direction between pulses, preserving face buttons and the right stick. */
+    if (port_no < PAD_MAX_HOST_PORTS) {
+        extern int ps3_host_pause_menu(void) __attribute__((weak));
+        static unsigned last[PAD_MAX_HOST_PORTS];
+        static unsigned long long next[PAD_MAX_HOST_PORTS];
+        if (ps3_host_pause_menu && ps3_host_pause_menu()) {
+            unsigned x = data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X];
+            unsigned y = data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y];
+            unsigned dir = data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] & 0xf0;
+            if (!dir) dir = (x < 64) | ((x > 192) << 1)
+                          | ((y < 64) << 2) | ((y > 192) << 3);
+            unsigned long long now = pad_now_ms();
+            if (dir && data->len && (dir != last[port_no] || now >= next[port_no])) {
+                next[port_no] = now + (dir == last[port_no] ? 150 : 330);
+                last[port_no] = dir;
+            } else {
+                if (data->len && !dir) last[port_no] = 0;
+                data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] &= ~0xf0;
+                data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X] = 128;
+                data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y] = 128;
+                if (data->len >= CELL_PAD_LEN_CHANGE_PRESS_ON) {
+                    data->button[CELL_PAD_BTN_OFFSET_PRESS_UP] = 0;
+                    data->button[CELL_PAD_BTN_OFFSET_PRESS_DOWN] = 0;
+                    data->button[CELL_PAD_BTN_OFFSET_PRESS_LEFT] = 0;
+                    data->button[CELL_PAD_BTN_OFFSET_PRESS_RIGHT] = 0;
+                }
+            }
+        } else last[port_no] = 0;
+    }
+#endif
     /* A non-zero len means "here is a CHANGE packet" -- the constant is literally
      * named CELL_PAD_LEN_CHANGE_DEFAULT. Hardware reports len = 0 once the port
      * has nothing new, and titles DRAIN on that: The Simpsons Arcade Game's
