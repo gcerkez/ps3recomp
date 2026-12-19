@@ -10,7 +10,7 @@
  * lifted MultiStream code provably expects:
  *
  *   - in:  MP3 bytes staged by the caller at LS[r3]; param block at
- *          LS[r4]; per-stream workspace pointer in r7 (state key).
+ *          LS[r4]; shared staging pointer in r7, voice index in r85.
  *   - out: param+0x00 (BE u32) = input bytes consumed -- written on
  *          EVERY return; param+0x10 (BE u32) = PCM bytes in the
  *          returned buffer; r3 = LS address of the PCM (in the
@@ -39,10 +39,10 @@
 
 #define CODEC_OUT_LS   0x1C900u   /* PIC BSS range, codec-owned */
 #define CODEC_IN_MAX   8192u      /* staged-input window cap */
-#define CODEC_MAX_STREAMS 8
+#define CODEC_MAX_STREAMS 64
 
 typedef struct {
-    uint32_t key;                 /* r7 stream workspace pointer */
+    uint32_t key;                 /* workspace and voice index */
     int      used;
     mp3dec_t dec;
     int16_t  hold[1152 * 2];      /* one max-size stereo frame */
@@ -143,8 +143,7 @@ static void codec_tail_push(codec_stream *st, const uint8_t *bytes, int len)
 }
 
 /* SAVESTATE RESET: called by the title glue after a savestate
- * restore. The stream table is keyed by guest workspace pointer
- * and a same-format restart is never detected (notes 040); the
+ * restore. Decoder state belongs to the running timeline, but the
  * restored workspaces belong to the saved timeline, so drop
  * every stream -- stream_for() re-initialises slots on use. */
 void ps3_spu_mp3_reset_streams(void)
@@ -167,8 +166,25 @@ int ps3_spu_mp3_pic_invoke(spu_context *ctx, uint32_t entry)
     const uint32_t lr     = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
     const int site_b = (lr == 0x6EB0u);
 
-    codec_stream *st = stream_for(key);
+    /* Comet Crash stages overlapping sounds at the same r7. Its outer
+     * voice loop increments r85 alongside the 48-byte descriptor offset.
+     * Keep the reservoir, synthesis history and primed PCM per voice. */
+    const uint32_t voice = ctx->gpr[85]._u32[0];
+    const int prime = (lr == 0x6E2Cu);
+    uint32_t stream_key = key;
+    if (site_b || prime)
+        stream_key |= voice * SPU_LS_SIZE;
+    codec_stream *st = stream_for(stream_key);
     if (!st) return 0;
+
+    /* Site A starts a new sound or loop. A reused voice can have the
+     * same rate and channel count as its predecessor. Do not splice the
+     * old synthesis overlap or cached frames onto its first block. */
+    if (prime) {
+        mp3dec_init(&st->dec);
+        st->hold_bytes = st->tail_len = st->tail_nf = 0;
+        st->fmt_hz = st->fmt_ch = 0;
+    }
 
     uint32_t consumed = 0;
 
@@ -188,8 +204,10 @@ int ps3_spu_mp3_pic_invoke(spu_context *ctx, uint32_t entry)
             st->tail_len = 0;
             st->tail_nf = 0;
         }
+        /* The next bytes may be stale or belong to another voice. */
+        int span = flen > 0 && flen <= (int)avail ? flen : (int)avail;
         int samples = mp3dec_decode_frame(&st->dec, &ctx->ls[cursor],
-                                          (int)avail, st->hold, &info);
+                                          span, st->hold, &info);
         int ok = (samples > 0 && info.frame_bytes > 0 &&
                   (flen == 0 || info.frame_bytes == flen));
         if (!ok && flen > 0 && flen <= (int)avail) {
