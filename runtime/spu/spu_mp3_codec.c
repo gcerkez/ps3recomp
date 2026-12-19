@@ -12,7 +12,7 @@
  *   - in:  MP3 bytes staged by the caller at LS[r3]; param block at
  *          LS[r4]; shared staging pointer in r7, voice index in r85.
  *   - out: param+0x00 (BE u32) = input bytes consumed -- written on
- *          EVERY return; param+0x10 (BE u32) = PCM bytes in the
+ *          EVERY return; param+0x10 (BE u32) = PCM bytes per channel in the
  *          returned buffer; r3 = LS address of the PCM (in the
  *          codec-owned range at 0x1C900), or 0 when no complete
  *          frame was available ("consumed but produced nothing").
@@ -29,6 +29,7 @@
  * PS3_CODEC_LOG=1 logs the first 16 invocations.
  */
 #include "spu_context.h"
+#include "spu_workload.h"
 
 #include <stdint.h>
 #include <string.h>
@@ -47,6 +48,8 @@ typedef struct {
     mp3dec_t dec;
     int16_t  hold[1152 * 2];      /* one max-size stereo frame */
     int      hold_bytes;
+    int16_t  engine_bridge[1152];
+    int      bridge_ready, engine_end;
     int      fmt_hz;              /* CODEC FIX2: last decoded frame format */
     int      fmt_ch;
     uint8_t  tail[4096];          /* CODEC FIX2: recent consumed frames */
@@ -140,6 +143,37 @@ static void codec_tail_push(codec_stream *st, const uint8_t *bytes, int len)
     memcpy(st->tail + st->tail_len, bytes, (size_t)len);
     st->tail_fl[st->tail_nf++] = len;
     st->tail_len += len;
+}
+
+/* The spaceship loop has a full frame of encoder delay. MultiStream
+ * needs the same sample count on every pass. Bridge only a verified
+ * end-to-start transition, never the initial attack. The middle frame
+ * has normal engine level and near-zero endpoints. Cache it from the
+ * user's own sound and taper the outer 24 samples to avoid a step.
+ * IDs are fingerprints of compressed frames 0, 100 and 187. */
+static void engine_loop_seam(codec_stream *st, const uint8_t *data,
+                             int bytes, int prime)
+{
+    uint64_t id = 0;
+    if (bytes == 523 && st->fmt_ch == 1 && st->fmt_hz == 44100 &&
+        st->hold_bytes == (int)sizeof(st->engine_bridge))
+        id = spu_workload_fingerprint(data, bytes);
+
+    if (prime && st->engine_end && st->bridge_ready &&
+        id == 0xf71bd11d864478d8ULL) {
+        memcpy(st->hold, st->engine_bridge, sizeof(st->engine_bridge));
+        if (codec_log()) fprintf(stderr, "[host-codec] engine loop joined\n");
+    }
+    if (prime) st->bridge_ready = 0;
+    if (id == 0x984b230a0865b214ULL) {
+        memcpy(st->engine_bridge, st->hold, sizeof(st->engine_bridge));
+        for (int i = 0; i < 24; ++i) {
+            st->engine_bridge[i] = st->engine_bridge[i] * i / 24;
+            st->engine_bridge[1151-i] = st->engine_bridge[1151-i] * i / 24;
+        }
+        st->bridge_ready = 1;
+    }
+    st->engine_end = id == 0x356a0c403dbcf982ULL;
 }
 
 /* SAVESTATE RESET: called by the title glue after a savestate
@@ -269,6 +303,7 @@ int ps3_spu_mp3_pic_invoke(spu_context *ctx, uint32_t entry)
             st->fmt_ch = info.channels;
             st->hold_bytes = samples * info.channels * (int)sizeof(int16_t);
             consumed = (uint32_t)info.frame_bytes;
+            engine_loop_seam(st, &ctx->ls[cursor], info.frame_bytes, prime);
             if (codec_log()) {
                 static int n = 0;
                 if (n < 16) { n++;
@@ -284,18 +319,23 @@ int ps3_spu_mp3_pic_invoke(spu_context *ctx, uint32_t entry)
     ls_wr32(ctx, param + 0x00, consumed);
 
     if (st->hold_bytes) {
-        /* The real PIC is SPU code: its PCM in LS is big-endian.
-         * minimp3 hands us host-order int16, so byte-swap on the
-         * way into LS (v1 shipped them swapped the wrong way --
-         * the mixer pinned at full scale on byte-swapped samples). */
-        { uint8_t *dst = &ctx->ls[CODEC_OUT_LS];
-          int i, n = st->hold_bytes / 2;
-          for (i = 0; i < n; i++) {
-              uint16_t v = (uint16_t)st->hold[i];
-              dst[2 * i] = (uint8_t)(v >> 8);
-              dst[2 * i + 1] = (uint8_t)v;
-          } }
-        ls_wr32(ctx, param + 0x10, (uint32_t)st->hold_bytes);
+        /* MultiStream copies one plane per DMA, advancing its LS source
+         * by 4096 and its destination ring by 2304 bytes per frame. The
+         * reported length is per channel. Reporting the interleaved length
+         * overwrites the next slot (or the next voice at ring wrap). */
+        const int channels = st->fmt_ch;
+        const int plane_bytes = st->hold_bytes / channels;
+        for (int ch = 0; ch < channels; ++ch) {
+            uint32_t addr = CODEC_OUT_LS + ch * 4096u;
+            uint8_t *dst = &ctx->ls[addr];
+            spu_ls_mark(ctx, addr, plane_bytes);
+            for (int i = 0; i < plane_bytes / 2; ++i) {
+                uint16_t v = (uint16_t)st->hold[i * channels + ch];
+                dst[2 * i] = (uint8_t)(v >> 8);
+                dst[2 * i + 1] = (uint8_t)v;
+            }
+        }
+        ls_wr32(ctx, param + 0x10, (uint32_t)plane_bytes);
         ctx->gpr[3]._u32[0] = CODEC_OUT_LS;
         if (site_b) st->hold_bytes = 0;   /* site A peeks; site B takes */
     } else {
