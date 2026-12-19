@@ -135,23 +135,32 @@ int ps3_job187f00_compute_native(spu_context *ctx)
         }
     }
 
-    /* ---- phase 2: capped gnome sort, descending (func_00000230) ----
-     * Indices and the "next unsorted" cursor are the low halfwords of the lifted
-     * registers (the upper halfwords are carry-over the guest never reads). */
-    {
-        uint32_t idx = 1, nxt = 2, cnt = 10240;
-        while (idx <= 1023u && cnt != 0) {
-            const uint32_t prev = (idx - 1u) & 0xFFFFu;
-            cnt--;
-            if (key[idx] > key[prev]) {
-                const j_ent t = ent[idx]; ent[idx] = ent[prev]; ent[prev] = t;
-                const int32_t tk = key[idx]; key[idx] = key[prev]; key[prev] = tk;
-                idx = (idx == 1u) ? 1u : idx - 1u;
-            } else {
-                idx = nxt;
-                nxt = (nxt + 1u) & 0xFFFFu;
+    /* Each backward run of the guest gnome sort inserts one record
+     * into a sorted prefix. Charge one comparison per swap and one
+     * to advance (even at index zero, where the guest rechecks pair
+     * 0/1). Limit the search to the swaps left in the budget so a
+     * partially inserted final record ends in exactly the guest slot. */
+    uint32_t left = 10240;
+    for (uint32_t i = 1; i < J_N && left; ++i) {
+        const int32_t depth = key[i];
+        if (depth > key[i - 1]) {
+            uint32_t lo = i > left ? i - left : 0;
+            uint32_t hi = i - 1;
+            while (lo < hi) {
+                uint32_t mid = lo + (hi - lo) / 2;
+                if (depth > key[mid]) hi = mid;
+                else lo = mid + 1;  /* preserve equal-depth order */
             }
+            const uint32_t swaps = i - lo;
+            const j_ent item = ent[i];
+            memmove(ent + lo + 1, ent + lo, swaps * sizeof(*ent));
+            memmove(key + lo + 1, key + lo, swaps * sizeof(*key));
+            ent[lo] = item;
+            key[lo] = depth;
+            left -= swaps;
+            if (!left) break;
         }
+        --left;
     }
 
     /* ---- write the entries back, then phase 3: gather (func_000002BC) ---- */

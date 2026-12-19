@@ -58,7 +58,7 @@
 /* POOL SPIN EXPERIMENT: spin-then-park waits. Workers that find no
  * work spin briefly watching the submission sequence before parking
  * on the cond; the submitting caller spins briefly on its own job's
- * atomic completion counters before waiting on the finished cond.
+ * atomic completion count before waiting on the finished cond.
  * The mutex/cond protocol is unchanged and remains the authority:
  * every spin observation is only a hint, re-verified under the mutex
  * before any state is touched (and the job fields a worker could
@@ -79,7 +79,7 @@
 
 /* ------------------------------------------------------------------ */
 /* Small reentrant thread pool: callers submit one range job at a     */
-/* time and help drain it; workers always help on the queue head.     */
+/* time and help drain it; workers help the oldest unclaimed chunk.     */
 /* Multiple concurrent callers (several SPU threads running this job  */
 /* at once) each get their own job object on their own stack.         */
 /* ------------------------------------------------------------------ */
@@ -94,12 +94,9 @@ typedef struct jjob {
     uint32_t       n_chunks;
     uint32_t       next;       /* next chunk index to hand out */
     uint32_t       done;       /* chunks finished */
-    uint32_t       active;     /* threads currently draining this job */
-    _Atomic uint32_t a_done;   /* mirrors of done/active, written under */
-    _Atomic uint32_t a_active; /* the mutex, read lock-free ONLY by the */
-                               /* job's owner for its spin wait        */
+    _Atomic uint32_t a_done;   /* owner spin hint, verified under lock */
     struct jjob   *qnext;
-    pthread_cond_t finished;   /* broadcast when done==n_chunks && active==0 */
+    pthread_cond_t finished;   /* signalled when done==n_chunks */
 } jjob_t;
 
 static pthread_mutex_t j_pool_mtx  = PTHREAD_MUTEX_INITIALIZER;
@@ -110,27 +107,31 @@ static _Atomic uint32_t j_pool_seq = 0;  /* bumped on every enqueue */
 static int             j_pool_nworkers = 0;
 static int             j_pool_ready = 0;
 
-static void j_drain(jjob_t *j)
+/* Called with j_pool_mtx held. A claimed chunk pins the stack job
+ * until done is incremented under the same lock. No worker may touch
+ * the job after publishing the final completion and unlocking. */
+static void j_run_chunk_locked(jjob_t *j)
 {
-    for (;;) {
-        pthread_mutex_lock(&j_pool_mtx);
-        if (j->next >= j->n_chunks) {
-            pthread_mutex_unlock(&j_pool_mtx);
-            return;
-        }
-        uint32_t ci = j->next++;
-        pthread_mutex_unlock(&j_pool_mtx);
+    uint32_t b = j->next++ * j->chunk;
+    uint32_t e = b + j->chunk;
+    if (e > j->n_items) e = j->n_items;
+    pthread_mutex_unlock(&j_pool_mtx);
+    j->fn(j->arg, b, e);
+    pthread_mutex_lock(&j_pool_mtx);
+    ++j->done;
+    atomic_store_explicit(&j->a_done, j->done, memory_order_release);
+    if (j->done == j->n_chunks)
+        pthread_cond_signal(&j->finished);
+}
 
-        uint32_t b = ci * j->chunk;
-        uint32_t e = b + j->chunk;
-        if (e > j->n_items) e = j->n_items;
-        j->fn(j->arg, b, e);
-
-        pthread_mutex_lock(&j_pool_mtx);
-        j->done++;
-        atomic_store_explicit(&j->a_done, j->done, memory_order_release);
-        pthread_mutex_unlock(&j_pool_mtx);
-    }
+/* Skip fully claimed jobs even while their last chunks are running.
+ * Otherwise idle workers repeatedly take the mutex to drain an empty
+ * job, blocking the threads trying to report completion. */
+static jjob_t *j_available_locked(void)
+{
+    jjob_t *j = atomic_load_explicit(&j_pool_head, memory_order_relaxed);
+    while (j && j->next == j->n_chunks) j = j->qnext;
+    return j;
 }
 
 static int j_spin_worker = J_SPIN_WORKER;
@@ -140,31 +141,11 @@ static void *j_worker(void *unused)
     (void)unused;
     for (;;) {
         pthread_mutex_lock(&j_pool_mtx);
-        jjob_t *j = atomic_load_explicit(&j_pool_head, memory_order_relaxed);
-        if (j && j->done != j->n_chunks) {
-            /* Help with the head job. A worker must never re-take a
-             * completed job: its chunks are gone, so draining it is a
-             * no-op that would spin against the owner's wait and
-             * starve the pool mutex (found by the harness, which
-             * livelocked at full CPU). */
-            j->active++;
-            atomic_store_explicit(&j->a_active, j->active,
-                                  memory_order_release);
-            pthread_mutex_unlock(&j_pool_mtx);
-            j_drain(j);
-            pthread_mutex_lock(&j_pool_mtx);
-            j->active--;
-            atomic_store_explicit(&j->a_active, j->active,
-                                  memory_order_release);
-            if (j->done == j->n_chunks && j->active == 0)
-                pthread_cond_broadcast(&j->finished);
-            pthread_mutex_unlock(&j_pool_mtx);
-            continue;
-        }
-        /* Nothing to help with: no job queued, or the head job is
-         * complete and its owner is about to unlink it (the owner
-         * broadcasts j_pool_work when it does). Spin briefly watching
-         * the submission sequence -- in this workload the next group's
+        jjob_t *j;
+        while ((j = j_available_locked()) != NULL)
+            j_run_chunk_locked(j);
+        /* All chunks claimed. Wait for the next submission.
+         * In this workload the next group's
          * job is typically submitted within microseconds, and a cond
          * wake costs far more than the spin -- then park. */
         uint32_t seq = atomic_load_explicit(&j_pool_seq,
@@ -182,8 +163,7 @@ static void *j_worker(void *unused)
         if (bumped)
             continue;
         pthread_mutex_lock(&j_pool_mtx);
-        j = atomic_load_explicit(&j_pool_head, memory_order_relaxed);
-        if (!j || j->done == j->n_chunks)
+        if (!j_available_locked())
             pthread_cond_wait(&j_pool_work, &j_pool_mtx);
         pthread_mutex_unlock(&j_pool_mtx);
     }
@@ -249,9 +229,8 @@ static void j_pool_run_ex(jchunk_fn fn, void *arg, uint32_t n,
     j_pool_tail = &j;
     atomic_fetch_add_explicit(&j_pool_seq, 1, memory_order_release);
     pthread_cond_broadcast(&j_pool_work);
+    while (j.next < j.n_chunks) j_run_chunk_locked(&j);
     pthread_mutex_unlock(&j_pool_mtx);
-
-    j_drain(&j);
 
     /* Spin briefly on this job's own atomic counters: the tail chunks
      * usually complete within microseconds, and entering the cond
@@ -260,13 +239,12 @@ static void j_pool_run_ex(jchunk_fn fn, void *arg, uint32_t n,
      * counters and remains the authority for the unlink. */
     for (int s = 0; s < J_SPIN_CALLER; s++) {
         if (atomic_load_explicit(&j.a_done, memory_order_acquire)
-                == j.n_chunks &&
-            atomic_load_explicit(&j.a_active, memory_order_acquire) == 0)
+                == j.n_chunks)
             break;
         J_PAUSE();
     }
     pthread_mutex_lock(&j_pool_mtx);
-    while (!(j.done == j.n_chunks && j.active == 0))
+    while (j.done != j.n_chunks)
         pthread_cond_wait(&j.finished, &j_pool_mtx);
     /* unlink (only safe now: no worker can touch the job any more) */
     jjob_t *head = atomic_load_explicit(&j_pool_head, memory_order_relaxed);
@@ -284,9 +262,6 @@ static void j_pool_run_ex(jchunk_fn fn, void *arg, uint32_t n,
              q; q = q->qnext)
             j_pool_tail = q;
     }
-    /* wake workers parked on the completed head so they move on to
-     * whatever is queued behind it */
-    pthread_cond_broadcast(&j_pool_work);
     pthread_mutex_unlock(&j_pool_mtx);
     pthread_cond_destroy(&j.finished);
 }
