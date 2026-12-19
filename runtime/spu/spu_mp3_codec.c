@@ -44,7 +44,7 @@
 
 typedef struct {
     uint32_t key;                 /* workspace and voice index */
-    int      used;
+    uint64_t last_use;            /* zero marks an unused entry */
     mp3dec_t dec;
     int16_t  hold[1152 * 2];      /* one max-size stereo frame */
     int      hold_bytes;
@@ -59,6 +59,7 @@ typedef struct {
 } codec_stream;
 
 static codec_stream s_streams[CODEC_MAX_STREAMS];
+static uint64_t s_stream_clock;
 
 static void ls_wr32(spu_context *ctx, uint32_t addr, uint32_t v)
 {
@@ -72,23 +73,31 @@ static void ls_wr32(spu_context *ctx, uint32_t addr, uint32_t v)
 
 static codec_stream *stream_for(uint32_t key)
 {
-    int i;
-    for (i = 0; i < CODEC_MAX_STREAMS; i++)
-        if (s_streams[i].used && s_streams[i].key == key)
-            return &s_streams[i];
-    for (i = 0; i < CODEC_MAX_STREAMS; i++)
-        if (!s_streams[i].used) {
-            s_streams[i].used = 1;
-            s_streams[i].key = key;
-            s_streams[i].hold_bytes = 0;
-            s_streams[i].fmt_hz = 0;
-            s_streams[i].fmt_ch = 0;
-            s_streams[i].tail_len = 0;
-            s_streams[i].tail_nf = 0;
-            mp3dec_init(&s_streams[i].dec);
-            return &s_streams[i];
+    /* MultiStream gives us no close callback. Distinct voice keys over
+     * a session can exceed the number of simultaneous voices. Falling
+     * back to the PIC stub leaves consumed stale and can wedge the SPU.
+     * Recycle the least recently used decoder, preferring entries that
+     * have no primed PCM waiting for site B. */
+    codec_stream *slot = &s_streams[0];
+    for (int i = 0; i < CODEC_MAX_STREAMS; ++i) {
+        codec_stream *st = &s_streams[i];
+        if (!st->last_use) {
+            slot = st;  /* allocated densely until reset */
+            break;
         }
-    return NULL;
+        if (st->key == key) {
+            st->last_use = ++s_stream_clock;
+            return st;
+        }
+        if ((!st->hold_bytes && slot->hold_bytes) ||
+            (!!st->hold_bytes == !!slot->hold_bytes && st->last_use < slot->last_use))
+            slot = st;
+    }
+    memset(slot, 0, sizeof(*slot));
+    slot->key = key;
+    slot->last_use = ++s_stream_clock;
+    mp3dec_init(&slot->dec);
+    return slot;
 }
 
 static int codec_log(void)
@@ -183,6 +192,7 @@ static void engine_loop_seam(codec_stream *st, const uint8_t *data,
 void ps3_spu_mp3_reset_streams(void)
 {
     memset(s_streams, 0, sizeof s_streams);
+    s_stream_clock = 0;
     if (codec_log())
         fprintf(stderr, "[codec] savestate: stream table reset\n");
 }
@@ -209,7 +219,6 @@ int ps3_spu_mp3_pic_invoke(spu_context *ctx, uint32_t entry)
     if (site_b || prime)
         stream_key |= voice * SPU_LS_SIZE;
     codec_stream *st = stream_for(stream_key);
-    if (!st) return 0;
 
     /* Site A starts a new sound or loop. A reused voice can have the
      * same rate and channel count as its predecessor. Do not splice the
